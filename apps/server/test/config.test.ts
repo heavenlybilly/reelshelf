@@ -30,6 +30,9 @@ describe('configuration', () => {
     ['LOG_LEVEL', 'invalid'],
     ['SHUTDOWN_TIMEOUT_MS', '1'],
     ['QBITTORRENT_URL', 'http://secret:password@localhost'],
+    ['ADMIN_SETUP_TOKEN', 'too-short'],
+    ['AUTH_SECURE_COOKIES', 'yes'],
+    ['SESSION_TTL_SECONDS', '60'],
   ])('rejects invalid %s without echoing its value', (name, value) => {
     expect(() => {
       loadConfig({

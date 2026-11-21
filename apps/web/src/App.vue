@@ -1,5 +1,6 @@
 <script lang="ts" setup>
-import { RouterLink, RouterView } from 'vue-router';
+import { computed } from 'vue';
+import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router';
 import {
   Clapperboard,
   LibraryBig,
@@ -7,11 +8,27 @@ import {
   Settings2,
   HardDrive,
   ChevronRight,
+  LogOut,
 } from 'lucide-vue-next';
+import { logout, useAuthState } from '@/api/auth';
+
+const auth = useAuthState();
+const route = useRoute();
+const router = useRouter();
+const usesPublicLayout = computed(() => Boolean(route.meta.public));
+
+async function signOut(): Promise<void> {
+  await logout();
+  await router.replace('/login');
+}
 </script>
 
 <template>
-  <div class="app-shell">
+  <RouterView v-if="usesPublicLayout" />
+  <div
+    class="app-shell"
+    v-else
+  >
     <aside class="sidebar">
       <RouterLink
         aria-label="ReelShelf — главная"
@@ -65,6 +82,15 @@ import {
             <span>Медиатека в вашем хомлабе</span>
           </div>
         </div>
+        <button
+          class="logout-button"
+          @click="signOut"
+          type="button"
+        >
+          <LogOut :size="17" />
+          Выйти
+          <span>{{ auth.user?.username }}</span>
+        </button>
         <p>
           ReelShelf
           <span>Начальная версия</span>

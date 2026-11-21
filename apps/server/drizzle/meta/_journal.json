@@ -15,6 +15,13 @@
       "when": 1795247456435,
       "tag": "0001_windy_nightmare",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1795248415577,
+      "tag": "0002_wonderful_epoch",
+      "breakpoints": true
     }
   ]
 }

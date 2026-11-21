@@ -9,6 +9,35 @@ import { Lifecycle } from '../src/lifecycle.js';
 import { checkMediaDirectory } from '../src/storage.js';
 
 const directories: string[] = [];
+const setupToken = 'stage-one-test-setup-token-value';
+
+async function authenticate(
+  app: Awaited<ReturnType<typeof buildApp>>,
+): Promise<{
+  cookie: string;
+  csrfToken: string;
+}> {
+  const response = await app.inject({
+    method: 'POST',
+    payload: {
+      password: 'stage one secure password',
+      setupToken,
+      username: 'admin',
+    },
+    url: '/api/auth/setup',
+  });
+  const setCookie = response.headers['set-cookie'];
+  const cookieHeader = Array.isArray(setCookie) ? setCookie[0] : setCookie;
+
+  if (!cookieHeader) {
+    throw new Error('Authentication cookie is missing');
+  }
+
+  return {
+    cookie: cookieHeader.split(';')[0],
+    csrfToken: response.json().csrfToken,
+  };
+}
 
 async function temporaryDirectory(): Promise<string> {
   const directory = await mkdtemp(join(tmpdir(), 'reelshelf-stage1-'));
@@ -31,6 +60,7 @@ describe('readiness and errors', () => {
     const directory = await temporaryDirectory();
     const mediaRoot = join(directory, 'media');
     const app = await buildApp({
+      adminSetupToken: setupToken,
       databasePath: ':memory:',
       mediaRoot,
     });
@@ -45,7 +75,17 @@ describe('readiness and errors', () => {
       const { mkdir } = await import('node:fs/promises');
       await mkdir(mediaRoot);
       expect((await app.inject('/api/health/ready')).statusCode).toBe(200);
-      expect((await app.inject('/api/settings')).json()).toEqual({
+      const session = await authenticate(app);
+      expect(
+        (
+          await app.inject({
+            headers: {
+              cookie: session.cookie,
+            },
+            url: '/api/settings',
+          })
+        ).json(),
+      ).toEqual({
         schemaVersion: 1,
         revision: 1,
         scanIntervalSeconds: 300,
@@ -57,6 +97,7 @@ describe('readiness and errors', () => {
 
   it('uses a safe error envelope for unknown errors, validation and 404', async () => {
     const app = await buildApp({
+      adminSetupToken: setupToken,
       databasePath: ':memory:',
       mediaRoot: await temporaryDirectory(),
     });
@@ -84,6 +125,7 @@ describe('readiness and errors', () => {
     );
 
     try {
+      const session = await authenticate(app);
       const cases: [string, number, string][] = [
         ['/test-failure', 500, 'INTERNAL_ERROR'],
         ['/test-validation', 400, 'VALIDATION_ERROR'],
@@ -91,7 +133,12 @@ describe('readiness and errors', () => {
       ];
 
       for (const [url, statusCode, code] of cases) {
-        const response = await app.inject(url);
+        const response = await app.inject({
+          headers: {
+            cookie: session.cookie,
+          },
+          url,
+        });
         expect(response.statusCode).toBe(statusCode);
         expect(response.json().error.code).toBe(code);
         expect(response.json().error.requestId).toEqual(expect.any(String));

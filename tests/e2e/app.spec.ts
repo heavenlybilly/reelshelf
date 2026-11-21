@@ -1,5 +1,58 @@
 import { test, expect } from '@playwright/test';
 
+const credentials = {
+  password: 'e2e secure password value',
+  username: 'admin',
+};
+
+test.describe.configure({
+  mode: 'serial',
+});
+
+test.beforeEach(async ({ page }, testInfo) => {
+  if (testInfo.title === 'initial setup creates the administrator') {
+    return;
+  }
+
+  const status = await page.request.get('/api/auth/status');
+  const auth = await status.json();
+
+  if (auth.setupRequired) {
+    await page.request.post('/api/auth/setup', {
+      data: {
+        ...credentials,
+        setupToken: 'e2e-setup-token-with-32-characters',
+      },
+    });
+  } else if (!auth.authenticated) {
+    await page.request.post('/api/auth/login', {
+      data: credentials,
+    });
+  }
+});
+
+test('initial setup creates the administrator', async ({ page }) => {
+  await page.goto('/');
+  await expect(page).toHaveURL(/\/setup$/);
+  await page.getByLabel('Имя пользователя').fill(credentials.username);
+  await page.getByLabel('Пароль').fill(credentials.password);
+  await page
+    .getByLabel('Код первоначальной настройки')
+    .fill('e2e-setup-token-with-32-characters');
+  await page
+    .getByRole('button', {
+      name: 'Создать администратора',
+    })
+    .click();
+  await expect(page).toHaveURL(/\/$/);
+  await expect(
+    page.getByRole('heading', {
+      exact: true,
+      name: 'Библиотека',
+    }),
+  ).toBeVisible();
+});
+
 test('navigation and live API health', async ({ page }) => {
   await page.goto('/');
   await expect(
@@ -86,4 +139,33 @@ test('shows unavailable media alongside database health', async ({ page }) => {
   await page.goto('/settings');
   await expect(page.getByText('Каталог медиатеки не найден.')).toBeVisible();
   await expect(page.getByText('API доступен. SQLite работает.')).toBeVisible();
+});
+
+test('logout protects pages and login restores access', async ({ page }) => {
+  await page.goto('/');
+  await page
+    .getByRole('button', {
+      name: /Выйти/,
+    })
+    .click();
+  await expect(page).toHaveURL(/\/login$/);
+  await expect(
+    page.getByRole('heading', {
+      name: 'Вход',
+    }),
+  ).toBeVisible();
+  await page.getByLabel('Имя пользователя').fill(credentials.username);
+  await page.getByLabel('Пароль').fill(credentials.password);
+  await page
+    .getByRole('button', {
+      name: 'Войти',
+    })
+    .click();
+  await expect(page).toHaveURL(/\/$/);
+  await expect(
+    page.getByRole('heading', {
+      name: 'Библиотека',
+      exact: true,
+    }),
+  ).toBeVisible();
 });

@@ -13,11 +13,14 @@ export default defineConfig({
     url: `${baseURL}/api/health`,
     reuseExistingServer: false,
     env: {
-      DATABASE_PATH: 'data/e2e.sqlite',
+      ADMIN_SETUP_TOKEN: 'e2e-setup-token-with-32-characters',
+      AUTH_SECURE_COOKIES: 'false',
+      DATABASE_PATH: `test-results/e2e-${process.pid}.sqlite`,
       MEDIA_ROOT: 'data',
       MEDIA_ACCESS_MODE: 'read-only',
       HOST: '127.0.0.1',
       PORT: port,
+      SESSION_TTL_SECONDS: '3600',
     },
   },
 });

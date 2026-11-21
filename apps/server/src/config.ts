@@ -4,6 +4,8 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export interface ServerConfig {
+  adminSetupToken?: string;
+  authSecureCookies: boolean;
   databasePath: string;
   host: string;
   logLevel: 'debug' | 'info' | 'warn' | 'error' | 'silent';
@@ -11,7 +13,22 @@ export interface ServerConfig {
   mediaAccessMode: 'read-only' | 'read-write';
   port: number;
   shutdownTimeoutMs: number;
+  sessionTtlSeconds: number;
   staticRoot?: string;
+}
+
+function readBoolean(
+  environment: NodeJS.ProcessEnv,
+  name: string,
+  fallback: boolean,
+): boolean {
+  const value = environment[name] ?? String(fallback);
+
+  if (value !== 'true' && value !== 'false') {
+    throw new Error(`${name}: допустимы true и false.`);
+  }
+
+  return value === 'true';
 }
 
 export const workspaceRoot = fileURLToPath(
@@ -112,6 +129,8 @@ export function loadConfig(
   }
 
   const config: ServerConfig = {
+    adminSetupToken: environment.ADMIN_SETUP_TOKEN?.trim() || undefined,
+    authSecureCookies: readBoolean(environment, 'AUTH_SECURE_COOKIES', false),
     databasePath: resolve(
       root,
       readText(environment, 'DATABASE_PATH', './data/reelshelf.sqlite'),
@@ -131,7 +150,21 @@ export function loadConfig(
       100,
       120000,
     ),
+    sessionTtlSeconds: readInteger(
+      environment,
+      'SESSION_TTL_SECONDS',
+      604800,
+      300,
+      2592000,
+    ),
   };
+
+  if (
+    config.adminSetupToken !== undefined &&
+    config.adminSetupToken.length < 24
+  ) {
+    throw new Error('ADMIN_SETUP_TOKEN: требуется не менее 24 символов.');
+  }
   const staticRoot = resolve(root, 'apps/web/dist');
 
   if (existsSync(staticRoot)) {

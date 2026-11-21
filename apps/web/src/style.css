@@ -141,6 +141,150 @@ button:focus-visible {
   display: flex;
   justify-content: space-between;
 }
+
+.logout-button {
+  align-items: center;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid #29292e;
+  color: #a7a7b3;
+  display: flex;
+  font: inherit;
+  font-size: 12px;
+  gap: 9px;
+  padding: 14px 10px;
+  width: 100%;
+}
+
+.logout-button:hover {
+  color: #eeeef4;
+}
+
+.logout-button span {
+  color: #767682;
+  margin-left: auto;
+  max-width: 100px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.auth-page {
+  align-items: center;
+  background:
+    radial-gradient(circle at 50% 10%, #352747 0, transparent 38%), #101014;
+  display: flex;
+  justify-content: center;
+  min-height: 100vh;
+  padding: 32px 20px;
+}
+
+.auth-card {
+  background: #17171d;
+  border: 1px solid #33313d;
+  border-radius: 18px;
+  box-shadow: 0 30px 80px #05050780;
+  max-width: 440px;
+  padding: 38px;
+  width: 100%;
+}
+
+.auth-brand {
+  align-items: center;
+  display: flex;
+  font-size: 24px;
+  font-weight: 750;
+  gap: 10px;
+  justify-content: center;
+  letter-spacing: -1px;
+}
+
+.auth-icon {
+  align-items: center;
+  background: #282234;
+  border: 1px solid #423653;
+  border-radius: 15px;
+  color: #c4adf2;
+  display: flex;
+  height: 58px;
+  justify-content: center;
+  margin: 34px auto 20px;
+  width: 58px;
+}
+
+.auth-card h1 {
+  font-size: 26px;
+  text-align: center;
+}
+
+.auth-description {
+  color: #9999a8;
+  font-size: 14px;
+  line-height: 1.6;
+  margin: 10px auto 27px;
+  max-width: 330px;
+  text-align: center;
+}
+
+.auth-card form {
+  display: grid;
+  gap: 10px;
+}
+
+.auth-card label {
+  color: #c5c5d0;
+  font-size: 13px;
+  margin-top: 8px;
+}
+
+.auth-card input {
+  background: #111116;
+  border: 1px solid #363640;
+  border-radius: 9px;
+  color: #eeeef4;
+  font: inherit;
+  font-size: 15px;
+  min-height: 44px;
+  padding: 0 13px;
+}
+
+.auth-card input:focus {
+  border-color: #9f86de;
+  outline: 2px solid #9f86de30;
+}
+
+.field-help,
+.auth-footnote {
+  color: #81818e;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.field-help code {
+  color: #baa7e3;
+}
+
+.form-error {
+  background: #3b2027;
+  border: 1px solid #6d353f;
+  border-radius: 8px;
+  color: #f2b5bd;
+  font-size: 13px;
+  margin-top: 8px;
+  padding: 11px 12px;
+}
+
+.auth-submit {
+  gap: 8px;
+  margin-top: 13px;
+  min-height: 44px;
+  width: 100%;
+}
+
+.auth-footnote {
+  margin-top: 23px;
+  text-align: center;
+}
 .workspace {
   margin-left: 244px;
   width: calc(100% - 244px);

@@ -15,11 +15,15 @@ import { AppError, registerErrorHandler } from './errors.js';
 import { checkMediaDirectory, prepareDatabaseDirectory } from './storage.js';
 import { SettingsStore } from './settings.js';
 import { Lifecycle } from './lifecycle.js';
+import { registerAuth } from './auth.js';
 
 interface BuildAppOptions {
+  adminSetupToken?: string;
+  authSecureCookies?: boolean;
   databasePath: string;
   mediaRoot: string;
   mediaAccessMode?: 'read-only' | 'read-write';
+  sessionTtlSeconds?: number;
   staticRoot?: string;
   logger?: boolean;
   logLevel?: string;
@@ -87,6 +91,12 @@ export async function buildApp(
         fileSize: MAX_TORRENT_SIZE_BYTES,
         files: 1,
       },
+    });
+
+    await registerAuth(app, sqlite, {
+      secureCookies: options.authSecureCookies ?? false,
+      sessionTtlSeconds: options.sessionTtlSeconds ?? 604800,
+      setupToken: options.adminSetupToken,
     });
 
     app.addHook('onRequest', async (request) => {

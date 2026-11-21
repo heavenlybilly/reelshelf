@@ -11,6 +11,9 @@ services:
       MEDIA_ACCESS_MODE: read-only
       LOG_LEVEL: ${LOG_LEVEL:-info}
       SHUTDOWN_TIMEOUT_MS: ${SHUTDOWN_TIMEOUT_MS:-10000}
+      ADMIN_SETUP_TOKEN: ${ADMIN_SETUP_TOKEN}
+      AUTH_SECURE_COOKIES: ${AUTH_SECURE_COOKIES:-false}
+      SESSION_TTL_SECONDS: ${SESSION_TTL_SECONDS:-604800}
     volumes:
       - reelshelf-data:/data
       - ${MEDIA_HOST_PATH:-./data/media}:/media:ro
