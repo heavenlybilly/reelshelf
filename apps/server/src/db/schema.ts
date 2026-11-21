@@ -1,4 +1,51 @@
-import { index, integer, sqliteTable, text } from 'drizzle-orm/sqlite-core';
+import {
+  index,
+  integer,
+  real,
+  sqliteTable,
+  text,
+  uniqueIndex,
+} from 'drizzle-orm/sqlite-core';
+
+export const movies = sqliteTable(
+  'movies',
+  {
+    backdropPath: text('backdrop_path'),
+    id: integer('id').primaryKey({
+      autoIncrement: true,
+    }),
+    imdbId: text('imdb_id'),
+    localizedTitle: text('localized_title'),
+    metadataCheckedAt: integer('metadata_checked_at'),
+    metadataError: text('metadata_error'),
+    metadataMatchLocked: integer('metadata_match_locked', {
+      mode: 'boolean',
+    })
+      .notNull()
+      .default(false),
+    metadataMatchStatus: text('metadata_match_status')
+      .notNull()
+      .default('not_requested'),
+    originalLanguage: text('original_language'),
+    originalTitle: text('original_title').notNull(),
+    overview: text('overview'),
+    posterPath: text('poster_path'),
+    releaseYear: integer('release_year').notNull(),
+    runtimeMinutes: integer('runtime_minutes'),
+    tmdbId: integer('tmdb_id'),
+    voteAverage: real('vote_average'),
+    createdAt: integer('created_at').notNull(),
+    updatedAt: integer('updated_at').notNull(),
+  },
+  (table) => [
+    uniqueIndex('movies_title_year_unique').on(
+      table.originalTitle,
+      table.releaseYear,
+    ),
+    uniqueIndex('movies_tmdb_id_unique').on(table.tmdbId),
+    uniqueIndex('movies_imdb_id_unique').on(table.imdbId),
+  ],
+);
 
 export const mediaFiles = sqliteTable('media_files', {
   id: integer('id').primaryKey({
@@ -6,10 +53,19 @@ export const mediaFiles = sqliteTable('media_files', {
   }),
   relativePath: text('relative_path').notNull().unique(),
   displayName: text('display_name').notNull(),
+  originalFileName: text('original_file_name').notNull().default(''),
+  extension: text('extension').notNull().default(''),
+  structureStatus: text('structure_status').notNull().default('unmatched'),
+  movieId: integer('movie_id').references(() => movies.id, {
+    onDelete: 'set null',
+  }),
   sizeBytes: integer('size_bytes').notNull(),
   modifiedAt: integer('modified_at', {
     mode: 'timestamp_ms',
   }).notNull(),
+  originalRelativePath: text('original_relative_path'),
+  trashRelativePath: text('trash_relative_path'),
+  trashedAt: integer('trashed_at'),
   discoveredAt: integer('discovered_at').notNull().default(0),
   lastSeenAt: integer('last_seen_at').notNull().default(0),
 });
@@ -54,6 +110,7 @@ export const libraryScanErrors = sqliteTable(
 
 export const appSettings = sqliteTable('app_settings', {
   id: integer('id').primaryKey(),
+  mediaPath: text('media_path'),
   schemaVersion: integer('schema_version').notNull(),
   revision: integer('revision').notNull(),
   scanIntervalSeconds: integer('scan_interval_seconds').notNull(),

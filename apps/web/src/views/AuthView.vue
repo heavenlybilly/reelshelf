@@ -82,12 +82,12 @@ async function submit(): Promise<void> {
       </div>
       <div class="auth-icon">
         <ShieldCheck
-          :size="28"
           v-if="isSetup"
+          :size="28"
         />
         <KeyRound
-          :size="28"
           v-else
+          :size="28"
         />
       </div>
       <h1>{{ title }}</h1>
@@ -97,35 +97,35 @@ async function submit(): Promise<void> {
       <form @submit.prevent="submit">
         <label for="username">Имя пользователя</label>
         <input
-          autocomplete="username"
           id="username"
+          v-model.trim="username"
+          autocomplete="username"
           minlength="3"
           name="username"
           pattern="[a-zA-Z0-9._-]+"
           required
           type="text"
-          v-model.trim="username"
         />
         <label for="password">Пароль</label>
         <input
-          :autocomplete="isSetup ? 'new-password' : 'current-password'"
           id="password"
+          v-model="password"
+          :autocomplete="isSetup ? 'new-password' : 'current-password'"
           minlength="12"
           name="password"
           required
           type="password"
-          v-model="password"
         />
         <template v-if="isSetup">
           <label for="setup-token">Код первоначальной настройки</label>
           <input
-            autocomplete="off"
             id="setup-token"
+            v-model="setupToken"
+            autocomplete="off"
             minlength="24"
             name="setup-token"
             required
             type="password"
-            v-model="setupToken"
           />
           <p class="field-help">
             Код находится в
@@ -136,9 +136,9 @@ async function submit(): Promise<void> {
           </p>
         </template>
         <p
+          v-if="error"
           class="form-error"
           role="alert"
-          v-if="error"
         >
           {{ error }}
         </p>

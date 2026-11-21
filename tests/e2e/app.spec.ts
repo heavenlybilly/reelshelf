@@ -136,6 +136,131 @@ test('manual scan updates the library status', async ({ page }) => {
   ).toBeEnabled();
 });
 
+test('finds a movie and opens its details', async ({ page }) => {
+  await page.route('**/api/library', async (route) => {
+    await route.fulfill({
+      json: {
+        files: [
+          {
+            displayName: 'The Matrix',
+            extension: '.mkv',
+            id: 901,
+            modifiedAt: '2026-11-21T10:00:00.000Z',
+            movie: {
+              id: 501,
+              imdbId: null,
+              metadataCheckedAt: null,
+              metadataError: null,
+              metadataMatchLocked: false,
+              metadataMatchStatus: 'not_requested',
+              originalTitle: 'The Matrix',
+              releaseYear: 1999,
+              tmdbId: null,
+            },
+            originalFileName: 'The Matrix (1999).mkv',
+            relativePath: 'The Matrix (1999)/The Matrix (1999).mkv',
+            sizeBytes: 2048,
+            structureStatus: 'valid',
+          },
+          {
+            displayName: 'unknown.release',
+            extension: '.mp4',
+            id: 902,
+            modifiedAt: '2026-11-20T10:00:00.000Z',
+            movie: null,
+            originalFileName: 'unknown.release.mp4',
+            relativePath: 'downloads/unknown.release.mp4',
+            sizeBytes: 1024,
+            structureStatus: 'unmatched',
+          },
+        ],
+        mediaConfigured: true,
+        scan: null,
+        tmdbConfigured: true,
+      },
+      status: 200,
+    });
+  });
+  await page.route('**/api/library/movies/501/tmdb/search', async (route) => {
+    await route.fulfill({
+      json: {
+        candidates: [
+          {
+            originalLanguage: 'en',
+            originalTitle: 'The Matrix',
+            releaseYear: 1999,
+            title: 'Матрица',
+            tmdbId: 603,
+          },
+        ],
+        movie: {
+          id: 501,
+          imdbId: null,
+          metadataCheckedAt: '2026-11-21T10:00:00.000Z',
+          metadataError: null,
+          metadataMatchLocked: false,
+          metadataMatchStatus: 'needs_review',
+          originalTitle: 'The Matrix',
+          releaseYear: 1999,
+          tmdbId: null,
+        },
+        status: 'needs_review',
+      },
+      status: 200,
+    });
+  });
+  await page.route('**/api/library/movies/501/tmdb/match', async (route) => {
+    await route.fulfill({
+      json: {
+        id: 501,
+        imdbId: 'tt0133093',
+        metadataCheckedAt: '2026-11-21T10:00:00.000Z',
+        metadataError: null,
+        metadataMatchLocked: true,
+        metadataMatchStatus: 'matched',
+        originalTitle: 'The Matrix',
+        releaseYear: 1999,
+        tmdbId: 603,
+      },
+      status: 200,
+    });
+  });
+  await page.goto('/');
+  await page.getByPlaceholder('Название или имя файла').fill('Matrix');
+  const movieRow = page.getByRole('button', {
+    name: /The Matrix \(1999\)/,
+  });
+  await expect(movieRow).toBeVisible();
+  await expect(
+    page.getByText('unknown.release', {
+      exact: true,
+    }),
+  ).toBeHidden();
+  await movieRow.click();
+  await expect(
+    page.getByRole('complementary', {
+      name: 'Сведения о файле',
+    }),
+  ).toBeVisible();
+  await expect(page.getByLabel('Оригинальное название')).toHaveValue(
+    'The Matrix',
+  );
+  await expect(page.getByLabel('Год выпуска')).toHaveValue('1999');
+  await page
+    .getByRole('button', {
+      name: 'Найти',
+    })
+    .click();
+  await expect(page.getByText('Матрица')).toBeVisible();
+  await page
+    .getByRole('button', {
+      name: /The Matrix Матрица 1999/,
+    })
+    .click();
+  await expect(page.getByText('TMDB 603')).toBeVisible();
+  await expect(page.getByText('IMDb tt0133093')).toBeVisible();
+});
+
 test('shows unavailable media alongside database health', async ({ page }) => {
   await page.route('**/api/health/ready', async (route) => {
     await route.fulfill({

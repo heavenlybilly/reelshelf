@@ -6,29 +6,42 @@ import {
   LivenessSchema,
   ApiErrorSchema,
   HealthSchema,
+  MediaPathInputSchema,
   ReadinessSchema,
   SettingsSchema,
+  type MediaPathInput,
   type Readiness,
 } from '@reelshelf/contracts';
 import { openDatabase } from './db/index.js';
 import { AppError, registerErrorHandler } from './errors.js';
-import { checkMediaDirectory, prepareDatabaseDirectory } from './storage.js';
+import {
+  checkMediaDirectory,
+  prepareDatabaseDirectory,
+  resolveMediaDirectory,
+} from './storage.js';
 import { SettingsStore } from './settings.js';
 import { Lifecycle } from './lifecycle.js';
 import { registerAuth } from './auth.js';
 import { registerLibrary } from './library.js';
+import { MovieMetadataMatcher, TmdbClient } from './tmdb.js';
+import { registerDownloads, TransmissionClient } from './downloads.js';
 
 interface BuildAppOptions {
   adminSetupToken?: string;
   authSecureCookies?: boolean;
   databasePath: string;
-  mediaRoot: string;
-  mediaAccessMode?: 'read-only' | 'read-write';
+  transmissionPassword?: string;
+  transmissionTimeoutMs?: number;
+  transmissionUrl?: string;
+  transmissionUsername?: string;
   sessionTtlSeconds?: number;
   staticRoot?: string;
   logger?: boolean;
   logLevel?: string;
   lifecycle?: Lifecycle;
+  tmdbApiToken?: string;
+  tmdbLanguage?: string;
+  tmdbTimeoutMs?: number;
 }
 
 const MAX_TORRENT_SIZE_BYTES = 10 * 1024 * 1024;
@@ -99,7 +112,32 @@ export async function buildApp(
       sessionTtlSeconds: options.sessionTtlSeconds ?? 604800,
       setupToken: options.adminSetupToken,
     });
-    registerLibrary(app, sqlite, options.mediaRoot, lifecycle, settings);
+    const metadataMatcher = options.tmdbApiToken
+      ? new MovieMetadataMatcher(
+          sqlite,
+          new TmdbClient({
+            apiToken: options.tmdbApiToken,
+            language: options.tmdbLanguage ?? 'ru-RU',
+            timeoutMs: options.tmdbTimeoutMs ?? 5000,
+          }),
+        )
+      : undefined;
+    const library = registerLibrary(
+      app,
+      sqlite,
+      lifecycle,
+      settings,
+      metadataMatcher,
+    );
+    const torrentClient = options.transmissionUrl
+      ? new TransmissionClient({
+          baseUrl: options.transmissionUrl,
+          password: options.transmissionPassword,
+          timeoutMs: options.transmissionTimeoutMs ?? 5000,
+          username: options.transmissionUsername,
+        })
+      : undefined;
+    registerDownloads(app, torrentClient);
 
     app.addHook('onRequest', async (request) => {
       if (lifecycle.stopping && !request.url.startsWith('/api/health/')) {
@@ -164,10 +202,7 @@ export async function buildApp(
           database = 'error';
         }
 
-        const media = await checkMediaDirectory(
-          options.mediaRoot,
-          options.mediaAccessMode ?? 'read-only',
-        );
+        const media = await checkMediaDirectory(settings.read().mediaPath);
         const ready =
           database === 'ok' && media.status === 'ok' && !lifecycle.stopping;
 
@@ -192,6 +227,31 @@ export async function buildApp(
       },
       async () => {
         return settings.read();
+      },
+    );
+
+    app.put<{ Body: MediaPathInput }>(
+      '/api/settings/media-path',
+      {
+        schema: {
+          body: MediaPathInputSchema,
+          response: {
+            200: SettingsSchema,
+            400: ApiErrorSchema,
+            409: ApiErrorSchema,
+            500: ApiErrorSchema,
+          },
+        },
+      },
+      async (request) => {
+        const mediaPath = await resolveMediaDirectory(request.body.mediaPath);
+        const updated = settings.updateMediaPath(
+          mediaPath,
+          request.body.revision,
+        );
+        library.setMediaRoot(mediaPath);
+
+        return updated;
       },
     );
 

@@ -26,7 +26,8 @@ export class SettingsStore {
       .prepare(
         `
       SELECT schema_version AS schemaVersion, revision,
-        scan_interval_seconds AS scanIntervalSeconds
+        scan_interval_seconds AS scanIntervalSeconds,
+        media_path AS mediaPath
       FROM app_settings WHERE id = 1
     `,
       )
@@ -53,6 +54,28 @@ export class SettingsStore {
     }
 
     return row;
+  }
+
+  updateMediaPath(mediaPath: string, expectedRevision: number): Settings {
+    const result = this.sqlite
+      .prepare(
+        `
+      UPDATE app_settings
+      SET media_path = ?, revision = revision + 1
+      WHERE id = 1 AND revision = ? AND schema_version = 1
+    `,
+      )
+      .run(mediaPath, expectedRevision);
+
+    if (result.changes !== 1) {
+      throw new AppError(
+        'SETTINGS_CONFLICT',
+        'Настройки уже изменены. Обновите данные.',
+        409,
+      );
+    }
+
+    return this.read();
   }
 
   /**

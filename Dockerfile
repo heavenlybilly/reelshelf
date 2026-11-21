@@ -36,15 +36,14 @@ WORKDIR /app
 ENV NODE_ENV=production \
     HOST=0.0.0.0 \
     PORT=3000 \
-    DATABASE_PATH=/data/reelshelf.sqlite \
-    MEDIA_ROOT=/media
+    DATABASE_PATH=/data/reelshelf.sqlite
 
 COPY --from=build --chown=node:node /runtime ./apps/server
 COPY --from=build --chown=node:node /app/apps/web/dist ./apps/web/dist
 
 # Постоянные данные и запуск без root
-RUN mkdir -p /data /media \
-    && chown node:node /data /media
+RUN mkdir -p /data \
+    && chown node:node /data
 
 USER node
 

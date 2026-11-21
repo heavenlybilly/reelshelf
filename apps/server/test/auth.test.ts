@@ -27,7 +27,6 @@ describe('administrator authentication', () => {
     await expect(
       buildApp({
         databasePath: ':memory:',
-        mediaRoot: '/tmp',
       }),
     ).rejects.toMatchObject({
       code: 'AUTH_SETUP_TOKEN_REQUIRED',
@@ -39,7 +38,6 @@ describe('administrator authentication', () => {
       adminSetupToken: setupToken,
       authSecureCookies: true,
       databasePath: ':memory:',
-      mediaRoot: '/tmp',
     });
 
     try {
@@ -150,7 +148,6 @@ describe('administrator authentication', () => {
     const app = await buildApp({
       adminSetupToken: setupToken,
       databasePath: ':memory:',
-      mediaRoot: '/tmp',
     });
 
     try {

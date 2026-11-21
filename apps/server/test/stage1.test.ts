@@ -1,4 +1,4 @@
-import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -62,20 +62,32 @@ describe('readiness and errors', () => {
     const app = await buildApp({
       adminSetupToken: setupToken,
       databasePath: ':memory:',
-      mediaRoot,
     });
 
     try {
       expect((await app.inject('/api/health/live')).statusCode).toBe(200);
       const readiness = await app.inject('/api/health/ready');
       expect(readiness.statusCode).toBe(503);
-      expect(readiness.json().media.code).toBe('MEDIA_NOT_FOUND');
+      expect(readiness.json().media.code).toBe('MEDIA_NOT_CONFIGURED');
       expect(readiness.body).not.toContain(mediaRoot);
 
       const { mkdir } = await import('node:fs/promises');
       await mkdir(mediaRoot);
-      expect((await app.inject('/api/health/ready')).statusCode).toBe(200);
       const session = await authenticate(app);
+      const update = await app.inject({
+        headers: {
+          cookie: session.cookie,
+          'x-csrf-token': session.csrfToken,
+        },
+        method: 'PUT',
+        payload: {
+          mediaPath: mediaRoot,
+          revision: 1,
+        },
+        url: '/api/settings/media-path',
+      });
+      expect(update.statusCode).toBe(200);
+      expect((await app.inject('/api/health/ready')).statusCode).toBe(200);
       expect(
         (
           await app.inject({
@@ -86,8 +98,9 @@ describe('readiness and errors', () => {
           })
         ).json(),
       ).toEqual({
+        mediaPath: await realpath(mediaRoot),
         schemaVersion: 1,
-        revision: 1,
+        revision: 2,
         scanIntervalSeconds: 300,
       });
     } finally {
@@ -99,7 +112,6 @@ describe('readiness and errors', () => {
     const app = await buildApp({
       adminSetupToken: setupToken,
       databasePath: ':memory:',
-      mediaRoot: await temporaryDirectory(),
     });
     app.get('/test-failure', async () => {
       throw new Error('/private/path secret-password');
@@ -156,7 +168,6 @@ describe('readiness and errors', () => {
     await expect(
       buildApp({
         databasePath: directory,
-        mediaRoot: directory,
       }),
     ).rejects.toMatchObject({
       code: 'DATABASE_UNAVAILABLE',
@@ -166,26 +177,21 @@ describe('readiness and errors', () => {
   it('reports a regular file instead of a media directory', async () => {
     const file = join(await temporaryDirectory(), 'file');
     await writeFile(file, 'test');
-    expect((await checkMediaDirectory(file, 'read-only')).code).toBe(
-      'MEDIA_NOT_DIRECTORY',
-    );
+    expect((await checkMediaDirectory(file)).code).toBe('MEDIA_NOT_DIRECTORY');
   });
 
   it.skipIf(process.getuid?.() === 0)(
-    'distinguishes media permission errors and read-only mode',
+    'requires read and write permissions for the media directory',
     async () => {
       const directory = await temporaryDirectory();
 
       try {
         await chmod(directory, 0o500);
-        expect((await checkMediaDirectory(directory, 'read-only')).status).toBe(
-          'ok',
-        );
-        expect((await checkMediaDirectory(directory, 'read-write')).code).toBe(
+        expect((await checkMediaDirectory(directory)).code).toBe(
           'MEDIA_ACCESS_DENIED',
         );
         await chmod(directory, 0o000);
-        expect((await checkMediaDirectory(directory, 'read-only')).code).toBe(
+        expect((await checkMediaDirectory(directory)).code).toBe(
           'MEDIA_ACCESS_DENIED',
         );
       } finally {

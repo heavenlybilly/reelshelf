@@ -9,12 +9,17 @@ export interface ServerConfig {
   databasePath: string;
   host: string;
   logLevel: 'debug' | 'info' | 'warn' | 'error' | 'silent';
-  mediaRoot: string;
-  mediaAccessMode: 'read-only' | 'read-write';
   port: number;
+  transmissionPassword?: string;
+  transmissionTimeoutMs: number;
+  transmissionUrl?: string;
+  transmissionUsername?: string;
   shutdownTimeoutMs: number;
   sessionTtlSeconds: number;
   staticRoot?: string;
+  tmdbApiToken?: string;
+  tmdbLanguage: string;
+  tmdbTimeoutMs: number;
 }
 
 function readBoolean(
@@ -81,11 +86,6 @@ export function loadConfig(
   root: string = workspaceRoot,
 ): ServerConfig {
   const host = readText(environment, 'HOST', '127.0.0.1');
-  const mediaAccessMode = readText(
-    environment,
-    'MEDIA_ACCESS_MODE',
-    'read-only',
-  );
   const logLevel = readText(environment, 'LOG_LEVEL', 'info');
 
   if (
@@ -97,22 +97,15 @@ export function loadConfig(
     );
   }
 
-  if (mediaAccessMode !== 'read-only' && mediaAccessMode !== 'read-write') {
-    throw new Error('MEDIA_ACCESS_MODE: допустимы read-only и read-write.');
-  }
-
   if (!['debug', 'info', 'warn', 'error', 'silent'].includes(logLevel)) {
     throw new Error('LOG_LEVEL: допустимы debug, info, warn, error и silent.');
   }
 
-  /*
-   * Параметры интеграции пока не используются, но некорректный URL лучше
-   * обнаружить до её включения. Логин и пароль не включаем в объект,
-   * доступный диагностическим маршрутам, и не выводим в ошибках.
-   */
-  if (environment.QBITTORRENT_URL !== undefined) {
+  let transmissionUrl: string | undefined;
+
+  if (environment.TRANSMISSION_URL !== undefined) {
     try {
-      const url = new URL(environment.QBITTORRENT_URL);
+      const url = new URL(environment.TRANSMISSION_URL);
 
       if (
         !['http:', 'https:'].includes(url.protocol) ||
@@ -121,11 +114,24 @@ export function loadConfig(
       ) {
         throw new Error();
       }
+
+      transmissionUrl = url.toString();
     } catch {
       throw new Error(
-        'QBITTORRENT_URL: требуется HTTP(S) URL без учётных данных.',
+        'TRANSMISSION_URL: требуется HTTP(S) URL без учётных данных.',
       );
     }
+  }
+
+  const transmissionUsername =
+    environment.TRANSMISSION_USERNAME?.trim() || undefined;
+  const transmissionPassword =
+    environment.TRANSMISSION_PASSWORD?.trim() || undefined;
+
+  if (Boolean(transmissionUsername) !== Boolean(transmissionPassword)) {
+    throw new Error(
+      'TRANSMISSION_USERNAME и TRANSMISSION_PASSWORD: укажите оба значения.',
+    );
   }
 
   const config: ServerConfig = {
@@ -137,12 +143,17 @@ export function loadConfig(
     ),
     host,
     logLevel: logLevel as ServerConfig['logLevel'],
-    mediaRoot: resolve(
-      root,
-      readText(environment, 'MEDIA_ROOT', './data/media'),
-    ),
-    mediaAccessMode,
     port: readInteger(environment, 'PORT', 3000, 1, 65535),
+    transmissionPassword,
+    transmissionTimeoutMs: readInteger(
+      environment,
+      'TRANSMISSION_TIMEOUT_MS',
+      5000,
+      500,
+      30000,
+    ),
+    transmissionUrl,
+    transmissionUsername,
     shutdownTimeoutMs: readInteger(
       environment,
       'SHUTDOWN_TIMEOUT_MS',
@@ -157,7 +168,20 @@ export function loadConfig(
       300,
       2592000,
     ),
+    tmdbApiToken: environment.TMDB_API_TOKEN?.trim() || undefined,
+    tmdbLanguage: readText(environment, 'TMDB_LANGUAGE', 'ru-RU'),
+    tmdbTimeoutMs: readInteger(
+      environment,
+      'TMDB_TIMEOUT_MS',
+      5000,
+      500,
+      30000,
+    ),
   };
+
+  if (!/^[a-z]{2}-[A-Z]{2}$/.test(config.tmdbLanguage)) {
+    throw new Error('TMDB_LANGUAGE: требуется формат языка xx-XX.');
+  }
 
   if (
     config.adminSetupToken !== undefined &&

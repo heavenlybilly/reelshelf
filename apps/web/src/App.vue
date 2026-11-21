@@ -26,8 +26,8 @@ async function signOut(): Promise<void> {
 <template>
   <RouterView v-if="usesPublicLayout" />
   <div
-    class="app-shell"
     v-else
+    class="app-shell"
   >
     <aside class="sidebar">
       <RouterLink
@@ -84,8 +84,8 @@ async function signOut(): Promise<void> {
         </div>
         <button
           class="logout-button"
-          @click="signOut"
           type="button"
+          @click="signOut"
         >
           <LogOut :size="17" />
           Выйти
@@ -105,8 +105,8 @@ async function signOut(): Promise<void> {
         <span class="workspace-badge">SELF-HOSTED</span>
       </header>
       <main
-        class="page-content"
         id="main-content"
+        class="page-content"
       >
         <RouterView />
       </main>

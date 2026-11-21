@@ -1,7 +1,6 @@
 import js from '@eslint/js';
 import tseslint from 'typescript-eslint';
 import vue from 'eslint-plugin-vue';
-import attributeOrder from './tools/eslint/vue-attribute-order.mjs';
 
 export default tseslint.config(
   {
@@ -68,13 +67,6 @@ export default tseslint.config(
   },
   {
     files: ['**/*.vue'],
-    plugins: {
-      project: {
-        rules: {
-          'vue-attribute-order': attributeOrder,
-        },
-      },
-    },
     languageOptions: {
       parserOptions: {
         parser: tseslint.parser,
@@ -82,7 +74,7 @@ export default tseslint.config(
     },
     rules: {
       'vue/multi-word-component-names': 'off',
-      'project/vue-attribute-order': 'error',
+      'vue/attributes-order': 'error',
       'vue/block-tag-newline': 'error',
       'vue/html-self-closing': [
         'error',

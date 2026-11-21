@@ -1,0 +1,70 @@
+version: '3'
+
+silent: true
+
+tasks:
+  default:
+    desc: Показать доступные команды
+    cmds:
+      - task --list
+
+  start:
+    desc: Собрать и запустить ReelShelf с Transmission
+    preconditions:
+      - sh: test -f .env
+        msg: Файл .env не найден. Создайте его из .env.example.
+      - sh: test -n "$(sed -n 's/^TRANSMISSION_PASSWORD=//p' .env)"
+        msg: Укажите TRANSMISSION_PASSWORD в .env.
+      - sh: test "$(sed -n 's/^TRANSMISSION_PASSWORD=//p' .env)" != "replace-with-a-long-random-password"
+        msg: Замените стандартный TRANSMISSION_PASSWORD в .env.
+    cmds:
+      - docker compose up --build -d
+      - docker compose ps
+
+  stop:
+    desc: Остановить контейнеры, сохранив данные
+    cmds:
+      - docker compose down
+
+  restart:
+    desc: Перезапустить работающие сервисы
+    cmds:
+      - docker compose restart
+      - docker compose ps
+
+  status:
+    desc: Показать состояние сервисов
+    cmds:
+      - docker compose ps
+
+  logs:
+    desc: Показать журналы всех сервисов
+    cmds:
+      - docker compose logs --follow --tail=200
+
+  logs:app:
+    desc: Показать журнал ReelShelf
+    cmds:
+      - docker compose logs --follow --tail=200 reelshelf
+
+  logs:torrent:
+    desc: Показать журнал Transmission
+    cmds:
+      - docker compose logs --follow --tail=200 transmission
+
+  dev:
+    desc: Запустить локальную разработку без Docker
+    cmds:
+      - pnpm dev
+
+  check:
+    desc: Выполнить быстрые проверки кода
+    cmds:
+      - pnpm format:check
+      - pnpm lint
+      - pnpm typecheck
+
+  test:
+    desc: Запустить модульные тесты
+    cmds:
+      - pnpm test

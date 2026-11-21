@@ -9,7 +9,6 @@ describe('application', () => {
     const app = await buildApp({
       adminSetupToken: 'application-test-setup-token-value',
       databasePath: ':memory:',
-      mediaRoot: tmpdir(),
     });
 
     try {
@@ -32,7 +31,6 @@ it('serves SPA routes without masking missing API endpoints and assets', async (
   const app = await buildApp({
     adminSetupToken: 'application-test-setup-token-value',
     databasePath: ':memory:',
-    mediaRoot: tmpdir(),
     staticRoot,
   });
 
