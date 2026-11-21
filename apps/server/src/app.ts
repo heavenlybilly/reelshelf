@@ -16,6 +16,7 @@ import { checkMediaDirectory, prepareDatabaseDirectory } from './storage.js';
 import { SettingsStore } from './settings.js';
 import { Lifecycle } from './lifecycle.js';
 import { registerAuth } from './auth.js';
+import { registerLibrary } from './library.js';
 
 interface BuildAppOptions {
   adminSetupToken?: string;
@@ -98,6 +99,7 @@ export async function buildApp(
       sessionTtlSeconds: options.sessionTtlSeconds ?? 604800,
       setupToken: options.adminSetupToken,
     });
+    registerLibrary(app, sqlite, options.mediaRoot, lifecycle, settings);
 
     app.addHook('onRequest', async (request) => {
       if (lifecycle.stopping && !request.url.startsWith('/api/health/')) {

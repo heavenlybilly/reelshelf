@@ -99,8 +99,8 @@ test('library fits desktop and mobile screens', async ({ page }) => {
     height: 844,
   });
   await expect(
-    page.getByRole('link', {
-      name: 'Открыть настройки',
+    page.getByRole('button', {
+      name: 'Сканировать',
     }),
   ).toBeVisible();
   expect(
@@ -114,10 +114,26 @@ test('library fits desktop and mobile screens', async ({ page }) => {
   });
   await page
     .getByRole('link', {
-      name: 'Открыть настройки',
+      exact: true,
+      name: 'Настройки',
     })
     .click();
   await expect(page.getByText('API доступен. SQLite работает.')).toBeVisible();
+});
+
+test('manual scan updates the library status', async ({ page }) => {
+  await page.goto('/');
+  await page
+    .getByRole('button', {
+      name: 'Сканировать',
+    })
+    .click();
+  await expect(page.getByText(/Найдено файлов: \d+/)).toBeVisible();
+  await expect(
+    page.getByRole('button', {
+      name: 'Сканировать',
+    }),
+  ).toBeEnabled();
 });
 
 test('shows unavailable media alongside database health', async ({ page }) => {

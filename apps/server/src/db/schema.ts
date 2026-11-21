@@ -10,7 +10,47 @@ export const mediaFiles = sqliteTable('media_files', {
   modifiedAt: integer('modified_at', {
     mode: 'timestamp_ms',
   }).notNull(),
+  discoveredAt: integer('discovered_at').notNull().default(0),
+  lastSeenAt: integer('last_seen_at').notNull().default(0),
 });
+
+export const libraryScans = sqliteTable(
+  'library_scans',
+  {
+    id: integer('id').primaryKey({
+      autoIncrement: true,
+    }),
+    status: text('status').notNull(),
+    trigger: text('trigger').notNull(),
+    startedAt: integer('started_at').notNull(),
+    completedAt: integer('completed_at'),
+    addedFiles: integer('added_files').notNull(),
+    changedFiles: integer('changed_files').notNull(),
+    removedFiles: integer('removed_files').notNull(),
+    discoveredFiles: integer('discovered_files').notNull(),
+    errorCount: integer('error_count').notNull(),
+    errorMessage: text('error_message'),
+  },
+  (table) => [index('library_scans_started_at_idx').on(table.startedAt)],
+);
+
+export const libraryScanErrors = sqliteTable(
+  'library_scan_errors',
+  {
+    id: integer('id').primaryKey({
+      autoIncrement: true,
+    }),
+    scanId: integer('scan_id')
+      .notNull()
+      .references(() => libraryScans.id, {
+        onDelete: 'cascade',
+      }),
+    relativePath: text('relative_path').notNull(),
+    code: text('code').notNull(),
+    message: text('message').notNull(),
+  },
+  (table) => [index('library_scan_errors_scan_id_idx').on(table.scanId)],
+);
 
 export const appSettings = sqliteTable('app_settings', {
   id: integer('id').primaryKey(),
