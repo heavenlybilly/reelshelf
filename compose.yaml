@@ -1,0 +1,16 @@
+services:
+  reelshelf:
+    build: .
+    ports:
+      - '127.0.0.1:3000:3000'
+    environment:
+      HOST: 0.0.0.0
+      PORT: 3000
+      DATABASE_PATH: /data/reelshelf.sqlite
+      MEDIA_ROOT: /media
+    volumes:
+      - reelshelf-data:/data
+      - ${MEDIA_HOST_PATH:-./data/media}:/media:ro
+    restart: unless-stopped
+volumes:
+  reelshelf-data:

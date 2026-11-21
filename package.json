@@ -1,0 +1,29 @@
+{
+  "name": "reelshelf",
+  "private": true,
+  "packageManager": "pnpm@11.25.0",
+  "engines": {
+    "node": ">=24 <25"
+  },
+  "scripts": {
+    "dev": "pnpm --filter @reelshelf/contracts build && pnpm --parallel --filter @reelshelf/server --filter @reelshelf/web dev",
+    "build": "pnpm -r build",
+    "typecheck": "pnpm --filter @reelshelf/contracts build && pnpm -r typecheck",
+    "test": "pnpm --filter @reelshelf/contracts build && pnpm -r test",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "test:e2e": "playwright test",
+    "db:generate": "pnpm --filter @reelshelf/server db:generate",
+    "db:migrate": "pnpm --filter @reelshelf/server db:migrate"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.0.0",
+    "eslint": "^9.0.0",
+    "eslint-plugin-vue": "^10.0.0",
+    "typescript-eslint": "^8.0.0",
+    "prettier": "^3.0.0",
+    "typescript": "^5.9.0",
+    "@playwright/test": "^1.56.0"
+  }
+}
