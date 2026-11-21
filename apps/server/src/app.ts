@@ -2,70 +2,196 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import multipart from '@fastify/multipart';
 import fastifyStatic from '@fastify/static';
 import type { TypeBoxTypeProvider } from '@fastify/type-provider-typebox';
-import { HealthSchema } from '@reelshelf/contracts';
+import {
+  LivenessSchema,
+  ApiErrorSchema,
+  HealthSchema,
+  ReadinessSchema,
+  SettingsSchema,
+  type Readiness,
+} from '@reelshelf/contracts';
 import { openDatabase } from './db/index.js';
+import { AppError, registerErrorHandler } from './errors.js';
+import { checkMediaDirectory, prepareDatabaseDirectory } from './storage.js';
+import { SettingsStore } from './settings.js';
+import { Lifecycle } from './lifecycle.js';
 
 interface BuildAppOptions {
   databasePath: string;
+  mediaRoot: string;
+  mediaAccessMode?: 'read-only' | 'read-write';
   staticRoot?: string;
   logger?: boolean;
+  logLevel?: string;
+  lifecycle?: Lifecycle;
 }
 
 const MAX_TORRENT_SIZE_BYTES = 10 * 1024 * 1024;
 
 /**
- * Создаёт приложение без открытия порта. Жизненным циклом управляет
- * вызывающий код: он обязан вызвать close(), чтобы освободить SQLite.
- * Разделение сборки и listen позволяет проверять API через inject().
+ * Подготавливает БД и настройки до открытия порта. Недоступная медиатека
+ * отражается в readiness, но не блокирует интерфейс диагностики.
+ * При успешном создании вызывающий код обязан вызвать close().
  */
 export async function buildApp(
   options: BuildAppOptions,
 ): Promise<FastifyInstance> {
-  const app = Fastify({
-    logger: options.logger ?? false,
-  }).withTypeProvider<TypeBoxTypeProvider>();
-  const { sqlite } = openDatabase(options.databasePath);
+  await prepareDatabaseDirectory(options.databasePath);
+  let connection: ReturnType<typeof openDatabase>;
 
+  try {
+    connection = openDatabase(options.databasePath);
+  } catch {
+    throw new AppError(
+      'DATABASE_UNAVAILABLE',
+      'Не удалось открыть SQLite или применить миграции. Проверьте DATABASE_PATH и резервную копию.',
+    );
+  }
+
+  const { sqlite } = connection;
+  const lifecycle = options.lifecycle ?? new Lifecycle();
+  const app = Fastify({
+    logger: options.logger
+      ? {
+          level: options.logLevel ?? 'info',
+          serializers: {
+            req(request: { method: string }) {
+              /* Не журналируем URL и query: они могут содержать секреты. */
+              return {
+                method: request.method,
+              };
+            },
+          },
+          redact: [
+            'req.headers.authorization',
+            'req.headers.cookie',
+            'res.headers["set-cookie"]',
+          ],
+        }
+      : false,
+  }).withTypeProvider<TypeBoxTypeProvider>();
+
+  app.addHook('preClose', async () => {
+    await lifecycle.stop();
+  });
   app.addHook('onClose', async () => {
     sqlite.close();
   });
 
-  await app.register(multipart, {
-    limits: {
-      fileSize: MAX_TORRENT_SIZE_BYTES,
-      files: 1,
-    },
-  });
+  registerErrorHandler(app);
 
-  app.get(
-    '/api/health',
-    {
-      schema: {
-        response: {
-          200: HealthSchema,
-        },
+  try {
+    const settings = new SettingsStore(sqlite);
+    await app.register(multipart, {
+      limits: {
+        fileSize: MAX_TORRENT_SIZE_BYTES,
+        files: 1,
       },
-    },
-    async () => {
-      sqlite.prepare('SELECT 1').get();
-
-      return {
-        status: 'ok' as const,
-        service: 'reelshelf' as const,
-        database: 'ok' as const,
-      };
-    },
-  );
-
-  if (options.staticRoot) {
-    await app.register(fastifyStatic, {
-      root: options.staticRoot,
     });
 
+    app.addHook('onRequest', async (request) => {
+      if (lifecycle.stopping && !request.url.startsWith('/api/health/')) {
+        throw new AppError('SERVER_STOPPING', 'Сервер завершает работу.', 503);
+      }
+    });
+
+    app.get(
+      '/api/health/live',
+      {
+        schema: {
+          response: {
+            200: LivenessSchema,
+          },
+        },
+      },
+      async () => {
+        return {
+          status: 'alive' as const,
+        };
+      },
+    );
+
+    /* Старый endpoint остаётся для совместимости интерфейса проверки БД. */
+    app.get(
+      '/api/health',
+      {
+        schema: {
+          response: {
+            200: HealthSchema,
+          },
+        },
+      },
+      async () => {
+        sqlite.prepare('SELECT 1').get();
+
+        return {
+          status: 'ok' as const,
+          service: 'reelshelf' as const,
+          database: 'ok' as const,
+        };
+      },
+    );
+
+    app.get(
+      '/api/health/ready',
+      {
+        schema: {
+          response: {
+            200: ReadinessSchema,
+            503: ReadinessSchema,
+          },
+        },
+      },
+      async (_request, reply) => {
+        let database: Readiness['database'] = 'ok';
+
+        try {
+          sqlite.prepare('SELECT 1').get();
+          settings.read();
+        } catch {
+          database = 'error';
+        }
+
+        const media = await checkMediaDirectory(
+          options.mediaRoot,
+          options.mediaAccessMode ?? 'read-only',
+        );
+        const ready =
+          database === 'ok' && media.status === 'ok' && !lifecycle.stopping;
+
+        return reply.code(ready ? 200 : 503).send({
+          status: ready ? 'ready' : 'not_ready',
+          database,
+          media,
+          shuttingDown: lifecycle.stopping,
+        });
+      },
+    );
+
+    app.get(
+      '/api/settings',
+      {
+        schema: {
+          response: {
+            200: SettingsSchema,
+            500: ApiErrorSchema,
+          },
+        },
+      },
+      async () => {
+        return settings.read();
+      },
+    );
+
+    if (options.staticRoot) {
+      await app.register(fastifyStatic, {
+        root: options.staticRoot,
+      });
+    }
+
     /*
-     * Vue Router должен получать index.html при прямом открытии страницы.
-     * Для API и отсутствующих ассетов сохраняем 404: HTML с кодом 200
-     * скрыл бы настоящую ошибку запроса или загрузки скрипта.
+     * Прямые переходы Vue Router получают index.html, но отсутствующие
+     * API и ассеты должны возвращать JSON-ошибку, а не успешный HTML.
      */
     app.setNotFoundHandler((request, reply) => {
       const pathname = request.url.split('?')[0] ?? '/';
@@ -74,15 +200,21 @@ export async function buildApp(
       const isApiRequest = pathname === '/api' || pathname.startsWith('/api/');
       const isAssetRequest = pathname.includes('.');
 
-      if (isPageRequest && !isApiRequest && !isAssetRequest) {
+      if (
+        options.staticRoot &&
+        isPageRequest &&
+        !isApiRequest &&
+        !isAssetRequest
+      ) {
         return reply.sendFile('index.html');
       }
 
-      return reply.code(404).send({
-        error: 'Not Found',
-      });
+      throw new AppError('NOT_FOUND', 'Ресурс не найден.', 404);
     });
-  }
 
-  return app;
+    return app;
+  } catch (error) {
+    await app.close();
+    throw error;
+  }
 }

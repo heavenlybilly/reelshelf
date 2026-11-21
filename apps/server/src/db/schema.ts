@@ -11,3 +11,10 @@ export const mediaFiles = sqliteTable('media_files', {
     mode: 'timestamp_ms',
   }).notNull(),
 });
+
+export const appSettings = sqliteTable('app_settings', {
+  id: integer('id').primaryKey(),
+  schemaVersion: integer('schema_version').notNull(),
+  revision: integer('revision').notNull(),
+  scanIntervalSeconds: integer('scan_interval_seconds').notNull(),
+});

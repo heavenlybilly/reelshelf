@@ -8,9 +8,14 @@ services:
       PORT: 3000
       DATABASE_PATH: /data/reelshelf.sqlite
       MEDIA_ROOT: /media
+      MEDIA_ACCESS_MODE: read-only
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      SHUTDOWN_TIMEOUT_MS: ${SHUTDOWN_TIMEOUT_MS:-10000}
     volumes:
       - reelshelf-data:/data
       - ${MEDIA_HOST_PATH:-./data/media}:/media:ro
+    # Covers the maximum supported application shutdown timeout (120 s).
+    stop_grace_period: 130s
     restart: unless-stopped
 volumes:
   reelshelf-data:

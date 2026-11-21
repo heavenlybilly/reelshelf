@@ -66,3 +66,24 @@ test('library fits desktop and mobile screens', async ({ page }) => {
     .click();
   await expect(page.getByText('API доступен. SQLite работает.')).toBeVisible();
 });
+
+test('shows unavailable media alongside database health', async ({ page }) => {
+  await page.route('**/api/health/ready', async (route) => {
+    await route.fulfill({
+      status: 503,
+      json: {
+        status: 'not_ready',
+        database: 'ok',
+        media: {
+          status: 'error',
+          code: 'MEDIA_NOT_FOUND',
+          message: 'Каталог медиатеки не найден.',
+        },
+        shuttingDown: false,
+      },
+    });
+  });
+  await page.goto('/settings');
+  await expect(page.getByText('Каталог медиатеки не найден.')).toBeVisible();
+  await expect(page.getByText('API доступен. SQLite работает.')).toBeVisible();
+});

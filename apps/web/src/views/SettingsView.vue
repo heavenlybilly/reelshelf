@@ -2,7 +2,7 @@
 import { computed } from 'vue';
 import { Server, RefreshCw, FolderOpen, PlugZap } from 'lucide-vue-next';
 import { useQuery } from '@tanstack/vue-query';
-import { fetchHealth } from '@/api/health';
+import { fetchHealth, fetchReadiness } from '@/api/health';
 import Button from '@/components/ui/button/Button.vue';
 
 const { data, isPending, isError, isFetching, refetch } = useQuery({
@@ -11,6 +11,30 @@ const { data, isPending, isError, isFetching, refetch } = useQuery({
     return fetchHealth(signal);
   },
   retry: 1,
+});
+
+const readiness = useQuery({
+  queryKey: ['readiness'],
+  queryFn: ({ signal }) => {
+    return fetchReadiness(signal);
+  },
+  retry: 1,
+});
+
+async function refreshStatus(): Promise<void> {
+  await Promise.all([refetch(), readiness.refetch()]);
+}
+
+const mediaStatus = computed(() => {
+  if (readiness.isPending.value) {
+    return 'Проверяем доступность каталога…';
+  }
+
+  if (readiness.isError.value) {
+    return 'Не удалось получить состояние каталога.';
+  }
+
+  return readiness.data.value?.media.message ?? 'Состояние неизвестно.';
 });
 
 const connectionStatus = computed(() => {
@@ -89,8 +113,8 @@ const refreshIconClasses = computed(() => {
         </span>
       </div>
       <Button
-        @click="refetch()"
-        :disabled="isFetching"
+        @click="refreshStatus"
+        :disabled="isFetching || readiness.isFetching.value"
       >
         <RefreshCw
           :class="refreshIconClasses"
@@ -109,10 +133,10 @@ const refreshIconClasses = computed(() => {
           <span class="feature-icon">
             <FolderOpen :size="22" />
           </span>
-          <span class="soft-badge">В разработке</span>
+          <span class="soft-badge">Диагностика</span>
         </div>
         <h3>Каталог медиатеки</h3>
-        <p>Подключение локальной папки с фильмами и сериалами.</p>
+        <p>{{ mediaStatus }}</p>
       </article>
       <article class="connection-card">
         <div class="connection-top">

@@ -1,46 +1,139 @@
 import { existsSync } from 'node:fs';
+import { isIP } from 'node:net';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-interface ServerConfig {
+export interface ServerConfig {
   databasePath: string;
   host: string;
+  logLevel: 'debug' | 'info' | 'warn' | 'error' | 'silent';
+  mediaRoot: string;
+  mediaAccessMode: 'read-only' | 'read-write';
   port: number;
+  shutdownTimeoutMs: number;
   staticRoot?: string;
 }
 
-/**
- * Разрешает относительные пути от корня приложения, а не от текущего cwd.
- * Одинаковая структура каталогов в dev и Docker позволяет запускать сервер
- * из корня репозитория и через фильтр workspace без смены расположения базы.
- */
-export function loadConfig(): ServerConfig {
-  const workspaceRoot = fileURLToPath(new URL('../../../', import.meta.url));
-  const staticRoot = resolve(workspaceRoot, 'apps/web/dist');
-  const port = Number(process.env.PORT ?? 3000);
-  const host = process.env.HOST ?? '127.0.0.1';
+export const workspaceRoot = fileURLToPath(
+  new URL('../../../', import.meta.url),
+);
 
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new Error('PORT должен быть целым числом от 1 до 65535.');
+function readText(
+  environment: NodeJS.ProcessEnv,
+  name: string,
+  fallback: string,
+): string {
+  const value = environment[name] ?? fallback;
+
+  if (value.trim().length === 0) {
+    throw new Error(`${name}: значение не должно быть пустым.`);
   }
 
-  if (host.trim().length === 0) {
-    throw new Error('HOST не должен быть пустым.');
+  return value;
+}
+
+function readInteger(
+  environment: NodeJS.ProcessEnv,
+  name: string,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  const text = readText(environment, name, String(fallback));
+  const value = Number(text);
+
+  if (
+    !/^\d+$/.test(text) ||
+    !Number.isSafeInteger(value) ||
+    value < min ||
+    value > max
+  ) {
+    throw new Error(`${name}: требуется целое число от ${min} до ${max}.`);
+  }
+
+  return value;
+}
+
+/**
+ * Чистая проверка конфигурации: ошибки содержат имя параметра, но не его
+ * значение. Относительные пути разрешаются от корня проекта независимо
+ * от cwd. Чтение .env выполняет точка входа, тесты передают отдельный объект.
+ */
+export function loadConfig(
+  environment: NodeJS.ProcessEnv = process.env,
+  root: string = workspaceRoot,
+): ServerConfig {
+  const host = readText(environment, 'HOST', '127.0.0.1');
+  const mediaAccessMode = readText(
+    environment,
+    'MEDIA_ACCESS_MODE',
+    'read-only',
+  );
+  const logLevel = readText(environment, 'LOG_LEVEL', 'info');
+
+  if (
+    isIP(host) === 0 &&
+    !/^(?=.{1,253}$)[a-zA-Z0-9]+(?:[.-][a-zA-Z0-9]+)*$/.test(host)
+  ) {
+    throw new Error(
+      'HOST: требуется IP-адрес или имя хоста без протокола и порта.',
+    );
+  }
+
+  if (mediaAccessMode !== 'read-only' && mediaAccessMode !== 'read-write') {
+    throw new Error('MEDIA_ACCESS_MODE: допустимы read-only и read-write.');
+  }
+
+  if (!['debug', 'info', 'warn', 'error', 'silent'].includes(logLevel)) {
+    throw new Error('LOG_LEVEL: допустимы debug, info, warn, error и silent.');
+  }
+
+  /*
+   * Параметры интеграции пока не используются, но некорректный URL лучше
+   * обнаружить до её включения. Логин и пароль не включаем в объект,
+   * доступный диагностическим маршрутам, и не выводим в ошибках.
+   */
+  if (environment.QBITTORRENT_URL !== undefined) {
+    try {
+      const url = new URL(environment.QBITTORRENT_URL);
+
+      if (
+        !['http:', 'https:'].includes(url.protocol) ||
+        url.username ||
+        url.password
+      ) {
+        throw new Error();
+      }
+    } catch {
+      throw new Error(
+        'QBITTORRENT_URL: требуется HTTP(S) URL без учётных данных.',
+      );
+    }
   }
 
   const config: ServerConfig = {
     databasePath: resolve(
-      workspaceRoot,
-      process.env.DATABASE_PATH ?? 'data/reelshelf.sqlite',
+      root,
+      readText(environment, 'DATABASE_PATH', './data/reelshelf.sqlite'),
     ),
     host,
-    port,
+    logLevel: logLevel as ServerConfig['logLevel'],
+    mediaRoot: resolve(
+      root,
+      readText(environment, 'MEDIA_ROOT', './data/media'),
+    ),
+    mediaAccessMode,
+    port: readInteger(environment, 'PORT', 3000, 1, 65535),
+    shutdownTimeoutMs: readInteger(
+      environment,
+      'SHUTDOWN_TIMEOUT_MS',
+      10000,
+      100,
+      120000,
+    ),
   };
+  const staticRoot = resolve(root, 'apps/web/dist');
 
-  /*
-   * В dev фронтенд обслуживает Vite. Отсутствие его production-сборки
-   * не мешает запуску API; статические файлы подключаем только при наличии.
-   */
   if (existsSync(staticRoot)) {
     config.staticRoot = staticRoot;
   }

@@ -14,6 +14,8 @@ export default defineConfig({
     reuseExistingServer: false,
     env: {
       DATABASE_PATH: 'data/e2e.sqlite',
+      MEDIA_ROOT: 'data',
+      MEDIA_ACCESS_MODE: 'read-only',
       HOST: '127.0.0.1',
       PORT: port,
     },

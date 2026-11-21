@@ -8,6 +8,7 @@ describe('application', () => {
   it('opens and migrates SQLite, reports health, and preserves API 404s', async () => {
     const app = await buildApp({
       databasePath: ':memory:',
+      mediaRoot: tmpdir(),
     });
 
     try {
@@ -29,6 +30,7 @@ it('serves SPA routes without masking missing API endpoints and assets', async (
   const staticRoot = await mkdtemp(join(tmpdir(), 'reelshelf-static-'));
   const app = await buildApp({
     databasePath: ':memory:',
+    mediaRoot: tmpdir(),
     staticRoot,
   });
 
