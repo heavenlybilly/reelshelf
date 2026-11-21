@@ -1,3 +1,6 @@
+import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, it, expect } from 'vitest';
 import { buildApp } from '../src/app.js';
 
@@ -20,4 +23,26 @@ describe('application', () => {
       await app.close();
     }
   });
+});
+
+it('serves SPA routes without masking missing API endpoints and assets', async () => {
+  const staticRoot = await mkdtemp(join(tmpdir(), 'reelshelf-static-'));
+  const app = await buildApp({
+    databasePath: ':memory:',
+    staticRoot,
+  });
+
+  try {
+    await writeFile(join(staticRoot, 'index.html'), '<main>ReelShelf</main>');
+    expect((await app.inject('/settings')).body).toContain('ReelShelf');
+    expect((await app.inject('/api')).statusCode).toBe(404);
+    expect((await app.inject('/api/missing')).statusCode).toBe(404);
+    expect((await app.inject('/missing.js')).statusCode).toBe(404);
+  } finally {
+    await app.close();
+    await rm(staticRoot, {
+      recursive: true,
+      force: true,
+    });
+  }
 });

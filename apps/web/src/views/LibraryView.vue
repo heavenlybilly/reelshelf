@@ -1,4 +1,4 @@
-<script setup lang="ts">
+<script lang="ts" setup>
 import { RouterLink } from 'vue-router';
 import {
   FolderOpen,
@@ -40,19 +40,19 @@ import {
           Больше порядка — больше времени на кино.
         </p>
         <RouterLink
-          to="/settings"
           class="primary-link"
+          to="/settings"
         >
           <SlidersHorizontal :size="17" />
           Открыть настройки
         </RouterLink>
       </div>
       <div
-        class="poster-scene"
         aria-hidden="true"
+        class="poster-scene"
       >
         <div class="poster poster-back">
-          <div class="poster-orbit"></div>
+          <div class="poster-orbit" />
           <span>
             BEYOND
             <br />
@@ -60,8 +60,8 @@ import {
           </span>
         </div>
         <div class="poster poster-front">
-          <div class="poster-sun"></div>
-          <div class="poster-mountain"></div>
+          <div class="poster-sun" />
+          <div class="poster-mountain" />
           <span class="poster-small">A WORLD WAITING TO BE FOUND</span>
           <strong>
             THE
@@ -74,8 +74,8 @@ import {
         </div>
         <div class="scene-play">
           <Play
-            :size="19"
             fill="currentColor"
+            :size="19"
           />
         </div>
       </div>
@@ -85,7 +85,9 @@ import {
       <span>Локальные файлы</span>
     </div>
     <div class="empty-state">
-      <div class="empty-icon"><FolderOpen :size="27" /></div>
+      <div class="empty-icon">
+        <FolderOpen :size="27" />
+      </div>
       <h3>Библиотека ещё не подключена</h3>
       <p>
         Здесь появятся фильмы и сериалы из вашего каталога.
@@ -96,14 +98,18 @@ import {
     </div>
     <div class="feature-grid">
       <article class="feature-card">
-        <span class="feature-icon"><Film :size="20" /></span>
+        <span class="feature-icon">
+          <Film :size="20" />
+        </span>
         <div>
           <h3>Единая библиотека</h3>
           <p>Фильмы и сериалы в одном пространстве.</p>
         </div>
       </article>
       <article class="feature-card">
-        <span class="feature-icon"><Download :size="20" /></span>
+        <span class="feature-icon">
+          <Download :size="20" />
+        </span>
         <div>
           <h3>Загрузки под контролем</h3>
           <p>Интеграция с qBittorrent — в разработке.</p>

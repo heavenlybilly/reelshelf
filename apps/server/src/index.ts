@@ -1,36 +1,48 @@
-import { existsSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { buildApp } from './app.js';
+import { loadConfig } from './config.js';
 
-const workspaceRoot = fileURLToPath(new URL('../../../', import.meta.url));
-const staticRoot = resolve(workspaceRoot, 'apps/web/dist');
+const config = loadConfig();
 const app = await buildApp({
-  databasePath: resolve(
-    workspaceRoot,
-    process.env.DATABASE_PATH ?? 'data/reelshelf.sqlite',
-  ),
-  ...(existsSync(staticRoot)
-    ? {
-        staticRoot,
-      }
-    : {}),
+  databasePath: config.databasePath,
+  staticRoot: config.staticRoot,
   logger: true,
 });
 
+let isShuttingDown = false;
+
+/*
+ * SIGINT и SIGTERM могут прийти последовательно. Закрываем сервер один раз:
+ * Fastify завершает запросы и вызывает onClose для SQLite. Ошибка закрытия
+ * должна быть зарегистрирована, а не стать необработанным отказом Promise.
+ */
+async function shutdown(): Promise<void> {
+  if (isShuttingDown) {
+    return;
+  }
+
+  isShuttingDown = true;
+
+  try {
+    await app.close();
+  } catch (error) {
+    app.log.error(error, 'Не удалось корректно завершить сервер.');
+    process.exitCode = 1;
+  }
+}
+
 for (const signal of ['SIGINT', 'SIGTERM']) {
   process.once(signal, () => {
-    void app.close();
+    void shutdown();
   });
 }
 
 try {
   await app.listen({
-    host: process.env.HOST ?? '127.0.0.1',
-    port: Number(process.env.PORT ?? 3000),
+    host: config.host,
+    port: config.port,
   });
 } catch (error) {
-  app.log.error(error);
-  await app.close();
+  app.log.error(error, 'Не удалось запустить сервер.');
   process.exitCode = 1;
+  await shutdown();
 }

@@ -31,7 +31,10 @@ test('library fits desktop and mobile screens', async ({ page }) => {
   });
   await page.goto('/');
   await expect(
-    page.getByRole('heading', { name: 'Библиотека', exact: true }),
+    page.getByRole('heading', {
+      name: 'Библиотека',
+      exact: true,
+    }),
   ).toBeVisible();
   await page.screenshot({
     path: 'test-results/library-desktop.png',
@@ -43,7 +46,9 @@ test('library fits desktop and mobile screens', async ({ page }) => {
     height: 844,
   });
   await expect(
-    page.getByRole('link', { name: 'Открыть настройки' }),
+    page.getByRole('link', {
+      name: 'Открыть настройки',
+    }),
   ).toBeVisible();
   expect(
     await page.evaluate(
@@ -54,6 +59,10 @@ test('library fits desktop and mobile screens', async ({ page }) => {
     path: 'test-results/library-mobile.png',
     fullPage: true,
   });
-  await page.getByRole('link', { name: 'Открыть настройки' }).click();
+  await page
+    .getByRole('link', {
+      name: 'Открыть настройки',
+    })
+    .click();
   await expect(page.getByText('API доступен. SQLite работает.')).toBeVisible();
 });

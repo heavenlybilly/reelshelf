@@ -1,20 +1,14 @@
-<script setup lang="ts">
+<script lang="ts" setup>
 import { computed } from 'vue';
 import { Server, RefreshCw, FolderOpen, PlugZap } from 'lucide-vue-next';
 import { useQuery } from '@tanstack/vue-query';
-import type { Health } from '@reelshelf/contracts';
+import { fetchHealth } from '@/api/health';
 import Button from '@/components/ui/button/Button.vue';
 
 const { data, isPending, isError, isFetching, refetch } = useQuery({
   queryKey: ['health'],
-  queryFn: async (): Promise<Health> => {
-    const response = await fetch('/api/health');
-
-    if (!response.ok) {
-      throw new Error('Сервер недоступен');
-    }
-
-    return response.json();
+  queryFn: ({ signal }) => {
+    return fetchHealth(signal);
   },
   retry: 1,
 });
@@ -34,6 +28,31 @@ const connectionStatus = computed(() => {
 
   return 'Состояние неизвестно.';
 });
+
+const statusLabel = computed(() => {
+  if (isPending.value) {
+    return 'Проверяем';
+  }
+
+  if (isError.value) {
+    return 'Недоступен';
+  }
+
+  return 'Подключено';
+});
+
+const statusClasses = computed(() => {
+  return {
+    'status-error': isError.value,
+    'status-ok': Boolean(data.value) && !isError.value && !isPending.value,
+  };
+});
+
+const refreshIconClasses = computed(() => {
+  return {
+    'is-spinning': isFetching.value,
+  };
+});
 </script>
 
 <template>
@@ -52,31 +71,30 @@ const connectionStatus = computed(() => {
       <span>Состояние подключения</span>
     </div>
     <div
-      class="settings-panel"
       aria-live="polite"
+      class="settings-panel"
     >
-      <div class="settings-icon"><Server :size="24" /></div>
+      <div class="settings-icon">
+        <Server :size="24" />
+      </div>
       <div class="settings-copy">
         <h2>Сервер и база данных</h2>
         <p>{{ connectionStatus }}</p>
         <span
           class="status-tag"
-          :class="{
-            'status-error': isError,
-            'status-ok': data && !isError && !isPending,
-          }"
+          :class="statusClasses"
         >
-          <span></span>
-          {{ isPending ? 'Проверяем' : isError ? 'Недоступен' : 'Подключено' }}
+          <span />
+          {{ statusLabel }}
         </span>
       </div>
       <Button
-        :disabled="isFetching"
         @click="refetch()"
+        :disabled="isFetching"
       >
         <RefreshCw
+          :class="refreshIconClasses"
           :size="16"
-          :class="{ 'is-spinning': isFetching }"
         />
         Проверить соединение
       </Button>
@@ -88,7 +106,9 @@ const connectionStatus = computed(() => {
     <div class="connection-grid">
       <article class="connection-card">
         <div class="connection-top">
-          <span class="feature-icon"><FolderOpen :size="22" /></span>
+          <span class="feature-icon">
+            <FolderOpen :size="22" />
+          </span>
           <span class="soft-badge">В разработке</span>
         </div>
         <h3>Каталог медиатеки</h3>
@@ -96,7 +116,9 @@ const connectionStatus = computed(() => {
       </article>
       <article class="connection-card">
         <div class="connection-top">
-          <span class="feature-icon"><PlugZap :size="22" /></span>
+          <span class="feature-icon">
+            <PlugZap :size="22" />
+          </span>
           <span class="soft-badge">В разработке</span>
         </div>
         <h3>qBittorrent</h3>

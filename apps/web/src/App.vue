@@ -1,4 +1,4 @@
-<script setup lang="ts">
+<script lang="ts" setup>
 import { RouterLink, RouterView } from 'vue-router';
 import {
   Clapperboard,
@@ -14,11 +14,13 @@ import {
   <div class="app-shell">
     <aside class="sidebar">
       <RouterLink
-        to="/"
-        class="brand"
         aria-label="ReelShelf — главная"
+        class="brand"
+        to="/"
       >
-        <span class="brand-icon"><Clapperboard :size="23" /></span>
+        <span class="brand-icon">
+          <Clapperboard :size="23" />
+        </span>
         <span>
           reel
           <span class="brand-light">shelf</span>
@@ -31,25 +33,25 @@ import {
         class="navigation"
       >
         <RouterLink
-          to="/"
           class="nav-item"
           exact-active-class="is-active"
+          to="/"
         >
           <LibraryBig :size="19" />
           <span>Библиотека</span>
         </RouterLink>
         <RouterLink
-          to="/downloads"
-          class="nav-item"
           active-class="is-active"
+          class="nav-item"
+          to="/downloads"
         >
           <Download :size="19" />
           <span>Загрузки</span>
         </RouterLink>
         <RouterLink
-          to="/settings"
-          class="nav-item"
           active-class="is-active"
+          class="nav-item"
+          to="/settings"
         >
           <Settings2 :size="19" />
           <span>Настройки</span>
@@ -77,8 +79,8 @@ import {
         <span class="workspace-badge">SELF-HOSTED</span>
       </header>
       <main
-        id="main-content"
         class="page-content"
+        id="main-content"
       >
         <RouterView />
       </main>
