@@ -89,8 +89,12 @@ func New(config Config, db *sql.DB) (*Server, error) {
 		cancel()
 		return nil, err
 	}
+	// Файловые операции с сохранённым намерением восстанавливаются после
+	// проверки хранилища ниже; остальные прерванные операции сразу помечаются
+	// ошибкой, чтобы не оставаться в состоянии running.
 	if _, err := db.Exec(`UPDATE operation_history SET status = 'error', completed_at = ?,
-		error_message = 'Операция прервана перезапуском сервера.' WHERE status = 'running'`, time.Now().UnixMilli()); err != nil {
+		error_message = 'Операция прервана перезапуском сервера.'
+		WHERE status = 'running' AND (phase IS NULL OR phase = '')`, time.Now().UnixMilli()); err != nil {
 		cancel()
 		return nil, err
 	}
@@ -102,6 +106,10 @@ func New(config Config, db *sql.DB) (*Server, error) {
 	})
 	if err == nil {
 		s.library.SetStorage(guard)
+		if recoverErr := s.library.RecoverInterrupted(); recoverErr != nil {
+			cancel()
+			return nil, recoverErr
+		}
 	}
 	if err != nil {
 		cancel()
@@ -124,7 +132,12 @@ func New(config Config, db *sql.DB) (*Server, error) {
 		})
 	}
 	if config.Transmission.BaseURL != "" {
-		s.transmission = &downloads.Service{DB: db, Client: downloads.NewClient(config.Transmission), Scan: s.library.WaitForScan, Storage: guard}
+		s.transmission = &downloads.Service{
+			DB: db, Client: downloads.NewClient(config.Transmission),
+			Scan: s.library.WaitForScan, ScanLocked: s.library.WaitForScanLocked,
+			RecoverLocked: s.library.RecoverDeferredLocked,
+			Storage:       guard, Gate: s.library.Gate(),
+		}
 		if err := s.transmission.Prepare(); err != nil {
 			var unavailable *downloads.Error
 			if !errors.As(err, &unavailable) || unavailable.Code != "DOWNLOADS_UNAVAILABLE" {

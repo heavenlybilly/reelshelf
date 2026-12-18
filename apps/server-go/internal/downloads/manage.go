@@ -23,7 +23,8 @@ type AddDownload struct {
 	Torrent     []byte
 }
 
-func (s *Service) Add(ctx context.Context, input AddDownload) (Object, error) {
+func (s *Service) Add(ctx context.Context, input AddDownload) (_ Object, err error) {
+	defer func() { err = mapFileError(err) }()
 	preview, err := ParseTorrent(input.Torrent)
 	if err != nil {
 		return nil, err
@@ -43,6 +44,13 @@ func (s *Service) Add(ctx context.Context, input AddDownload) (Object, error) {
 	if input.TMDB != nil && *input.TMDB < 1 {
 		return nil, &Error{"TMDB_ID_INVALID", "Укажите корректный TMDB ID.", 400}
 	}
+	unlock := s.lockJob(input.Hash)
+	defer unlock()
+	release, gateErr := s.acquireGate(ctx)
+	if gateErr != nil {
+		return nil, gateErr
+	}
+	defer release()
 	paths, err := s.paths()
 	if err != nil {
 		return nil, err
@@ -63,7 +71,7 @@ func (s *Service) Add(ctx context.Context, input AddDownload) (Object, error) {
 	}
 	if exists {
 		if pending {
-			return s.resumeAdd(ctx, input.Hash, input.Torrent)
+			return s.resumeAddLocked(ctx, input.Hash, input.Torrent)
 		}
 		_ = status
 		return nil, &Error{"TORRENT_DUPLICATE", "Этот торрент уже добавлен.", 409}
@@ -101,7 +109,7 @@ func (s *Service) Add(ctx context.Context, input AddDownload) (Object, error) {
 		}
 		return nil, err
 	}
-	return s.resumeAdd(ctx, input.Hash, input.Torrent)
+	return s.resumeAddLocked(ctx, input.Hash, input.Torrent)
 }
 
 func (s *Service) jobState(hash string) (string, bool, bool, error) {
@@ -138,9 +146,15 @@ func (s *Service) loadPendingAdd(hash string) (pendingAdd, error) {
  * торрента, его savePath, применённые files-wanted/метки и переименование.
  * При неопределённом результате задача, файлы и маркер владения сохраняются.
  */
-func (s *Service) resumeAdd(ctx context.Context, hash string, torrent []byte) (Object, error) {
+func (s *Service) resumeAdd(ctx context.Context, hash string, torrent []byte) (_ Object, err error) {
+	defer func() { err = mapFileError(err) }()
 	unlock := s.lockJob(hash)
 	defer unlock()
+	release, err := s.acquireGate(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	return s.resumeAddLocked(ctx, hash, torrent)
 }
 
@@ -450,7 +464,8 @@ func (s *Service) Prepare() error {
 	return nil
 }
 
-func (s *Service) Control(ctx context.Context, action, hash string) error {
+func (s *Service) Control(ctx context.Context, action, hash string) (err error) {
+	defer func() { err = mapFileError(err) }()
 	unlock := s.lockJob(hash)
 	defer unlock()
 	switch action {
@@ -462,7 +477,12 @@ func (s *Service) Control(ctx context.Context, action, hash string) error {
 			return err
 		}
 		if pending != 0 {
-			_, err := s.resumeAddLocked(ctx, hash, nil)
+			release, err := s.acquireGate(ctx)
+			if err != nil {
+				return err
+			}
+			defer release()
+			_, err = s.resumeAddLocked(ctx, hash, nil)
 			return err
 		}
 		if err := s.checkTorrentStartStorage(ctx, hash, status); err != nil {
@@ -484,7 +504,12 @@ func (s *Service) Control(ctx context.Context, action, hash string) error {
 			return err
 		}
 		if pending != 0 {
-			_, err := s.resumeAddLocked(ctx, hash, nil)
+			release, err := s.acquireGate(ctx)
+			if err != nil {
+				return err
+			}
+			defer release()
+			_, err = s.resumeAddLocked(ctx, hash, nil)
 			return err
 		}
 		return s.Import(ctx, hash, seed != 0)
@@ -507,6 +532,11 @@ func (s *Service) seedingAction(ctx context.Context, action, hash string) error 
 		if status != "ready" {
 			return &Error{"DOWNLOAD_NOT_READY", "Фильм ещё не готов.", 409}
 		}
+		release, err := s.acquireGate(ctx)
+		if err != nil {
+			return err
+		}
+		defer release()
 		if err := s.checkTorrentStartStorage(ctx, hash, status); err != nil {
 			return err
 		}
@@ -520,20 +550,40 @@ func (s *Service) seedingAction(ctx context.Context, action, hash string) error 
 	if status != "seeding_library" {
 		return s.Import(ctx, hash, false)
 	}
+	release, err := s.acquireGate(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
 	paths, err := s.paths()
 	if err != nil {
 		return err
 	}
-	// Остановка должна быть доступна и при отключённом хранилище: сначала
-	// останавливаем раздачу, затем проверяем том перед изменением данных.
-	if err := s.Client.Action(ctx, "stop", hash, false); err != nil {
+	/*
+	 * Завершение раздачи: сначала подтверждаем остановку и удаление задачи из
+	 * Transmission, и только затем очищаем staging-жёсткую ссылку и меняем
+	 * статус на completed. При ошибке remove или недоступном хранилище статус
+	 * seeding_library и ссылки сохраняются, поэтому библиотека продолжает
+	 * защищать файл, а повторный finish сначала проверит фактическое наличие
+	 * торрента в Transmission.
+	 */
+	torrent, err := s.actualTorrentState(ctx, hash)
+	if err != nil {
 		return err
 	}
-	if err := s.checkMediaStorage(paths.media); err != nil {
-		return err
-	}
-	if _, err := s.DB.Exec("UPDATE download_jobs SET status='completed',updated_at=? WHERE hash=? AND status='seeding_library'",
-		time.Now().UnixMilli(), hash); err != nil {
+	if torrent != nil {
+		// Остановка должна быть доступна и при отключённом хранилище: сначала
+		// останавливаем раздачу, затем проверяем том перед удалением задачи.
+		if err := s.Client.Action(ctx, "stop", hash, false); err != nil {
+			return err
+		}
+		if err := s.checkMediaStorage(paths.media); err != nil {
+			return err
+		}
+		if err := s.Client.Action(ctx, "remove", hash, false); err != nil {
+			return err
+		}
+	} else if err := s.checkMediaStorage(paths.media); err != nil {
 		return err
 	}
 	if err := s.checkMediaStorage(paths.media); err != nil {
@@ -545,14 +595,23 @@ func (s *Service) seedingAction(ctx context.Context, action, hash string) error 
 	if err := removeStage(paths.media, hash); err != nil {
 		return err
 	}
-	return s.Client.Action(ctx, "remove", hash, false)
+	_, err = s.DB.Exec(`UPDATE download_jobs SET status='completed', updated_at=?
+		WHERE hash=? AND status='seeding_library'`, time.Now().UnixMilli(), hash)
+	return err
 }
 
 func (s *Service) manageJob(ctx context.Context, action, hash string) error {
+	release, gateErr := s.acquireGate(ctx)
+	if gateErr != nil {
+		return gateErr
+	}
+	defer release()
 	var status, title string
-	var attempts, year int
-	err := s.DB.QueryRow("SELECT status,attempt_count,original_title,release_year FROM download_jobs WHERE hash=?", hash).
-		Scan(&status, &attempts, &title, &year)
+	var attempts, year, addPending int
+	var mediaFileID sql.NullInt64
+	err := s.DB.QueryRow(`SELECT status, attempt_count, original_title, release_year, media_file_id, add_pending
+		FROM download_jobs WHERE hash=?`, hash).
+		Scan(&status, &attempts, &title, &year, &mediaFileID, &addPending)
 	tracked := err == nil
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
@@ -575,6 +634,31 @@ func (s *Service) manageJob(ctx context.Context, action, hash string) error {
 		}
 		if row != nil {
 			return &Error{"DOWNLOAD_STILL_PRESENT", "Задача по-прежнему присутствует в Transmission.", 409}
+		}
+		if tracked {
+			paths, err := s.paths()
+			if err != nil {
+				return err
+			}
+			if addPending != 0 && status == "downloading" && !mediaFileID.Valid {
+				// Незавершённое добавление, которого нет в Transmission:
+				// освобождаем только подтверждённую пустую резервацию задачи.
+				if err := s.cancelPendingAdd(paths, hash, title, year); err != nil {
+					return err
+				}
+			} else {
+				needsCleanup, err := s.jobNeedsCleanup(paths, hash, title, year, status, mediaFileID)
+				if err != nil {
+					return err
+				}
+				if needsCleanup {
+					return &Error{
+						"DOWNLOAD_CLEANUP_REQUIRED",
+						"Задача ещё управляет служебными ссылками или каталогом импорта. Повторите импорт или завершите очистку, чтобы удалить запись задачи.",
+						409,
+					}
+				}
+			}
 		}
 		_, err = s.DB.Exec("DELETE FROM download_jobs WHERE hash=?", hash)
 		return err
@@ -640,6 +724,80 @@ func (s *Service) manageJob(ctx context.Context, action, hash string) error {
 	}
 	_, err = s.DB.Exec("DELETE FROM download_jobs WHERE hash=?", hash)
 	return err
+}
+
+func (s *Service) cancelPendingAdd(paths directories, hash, title string, year int) error {
+	if !torrentHash.MatchString(hash) {
+		return &Error{"TORRENT_HASH_INVALID", "Некорректный хеш торрента.", 400}
+	}
+	if paths.downloads == "" {
+		return &Error{"DOWNLOADS_NOT_CONFIGURED", "Каталог загрузок не настроен. Укажите абсолютный путь в настройках.", 409}
+	}
+	if paths.media != "" {
+		if err := s.checkMediaStorage(paths.media); err != nil {
+			return err
+		}
+		if _, err := os.Stat(paths.media); err != nil {
+			return err
+		}
+		stage := filepath.Join(paths.media, stagingDirectory, hash)
+		if _, err := os.Lstat(stage); err == nil {
+			return &Error{
+				"DOWNLOAD_CLEANUP_REQUIRED",
+				"Для незавершённого добавления обнаружен служебный каталог staging; удаление записи отложено.",
+				409,
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	if err := s.checkDownloadsStorage(paths.downloads); err != nil {
+		return err
+	}
+	name := fmt.Sprintf("%s (%d)", title, year)
+	if err := validateOwnershipInput(name, hash); err != nil {
+		return err
+	}
+	if err := s.checkDownloadsTree(filepath.Join(paths.downloads, name)); err != nil {
+		return err
+	}
+	return releaseOwnedReservation(paths.downloads, name, hash)
+}
+
+func (s *Service) jobNeedsCleanup(paths directories, hash, title string, year int, status string, mediaFileID sql.NullInt64) (bool, error) {
+	if mediaFileID.Valid && status != "completed" {
+		return true, nil
+	}
+	if torrentHash.MatchString(hash) && paths.media != "" {
+		if err := s.checkMediaStorage(paths.media); err != nil {
+			return false, err
+		}
+		if _, err := os.Stat(paths.media); err != nil {
+			return false, err
+		}
+		stage := filepath.Join(paths.media, stagingDirectory, hash)
+		if _, err := os.Lstat(stage); err == nil {
+			return true, nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return false, err
+		}
+	}
+	if paths.downloads != "" {
+		if err := s.checkDownloadsStorage(paths.downloads); err != nil {
+			return false, err
+		}
+		name := fmt.Sprintf("%s (%d)", title, year)
+		if localFileName(name) {
+			present, err := ownedDirectoryPresent(paths.downloads, name, hash)
+			if err != nil {
+				return false, err
+			}
+			if present {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 func verifyDelete(paths directories, savePath, name, hash string) error {

@@ -10,20 +10,48 @@ import (
 	"sync"
 	"time"
 
+	"reelshelf/server/internal/oplock"
 	"reelshelf/server/internal/storage"
 )
 
 type Service struct {
-	DB      *sql.DB
-	Client  *Client
-	Scan    func() error
-	Storage *storage.Guard
+	DB            *sql.DB
+	Client        *Client
+	Scan          func() error
+	ScanLocked    func() error
+	RecoverLocked func() error
+	Storage       *storage.Guard
+	Gate          *oplock.Gate
 
 	viewMu     sync.Mutex
 	lastView   *State
 	staleSince any
 	opMu       sync.Mutex
 	jobLocks   map[string]*sync.Mutex
+}
+
+func (s *Service) acquireGate(ctx context.Context) (func(), error) {
+	if s.Gate == nil {
+		return func() {}, nil
+	}
+	release, err := s.Gate.Acquire(ctx)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, &Error{"SERVER_STOPPING", "Сервер завершает работу.", 503}
+		}
+		return nil, err
+	}
+	return release, nil
+}
+
+func (s *Service) scanUnderGate() error {
+	if s.ScanLocked != nil {
+		return s.ScanLocked()
+	}
+	if s.Scan == nil {
+		return &Error{"DOWNLOAD_SCAN_UNAVAILABLE", "Сканирование медиатеки недоступно.", 503}
+	}
+	return s.Scan()
 }
 
 func (s *Service) lockJob(hash string) func() {
@@ -109,25 +137,44 @@ func (s *Service) checkMediaTree(path string) error {
 }
 
 type job struct {
-	hash   string
-	status string
-	title  string
-	year   int
-	index  int
-	name   string
-	size   int64
+	hash        string
+	status      string
+	title       string
+	year        int
+	index       int
+	name        string
+	size        int64
+	mediaFileID sql.NullInt64
 }
 
 func (s *Service) loadJob(hash string) (job, error) {
 	var value job
 	err := s.DB.QueryRow(`SELECT j.hash, j.status, j.original_title, j.release_year,
-		j.selected_file_index, j.selected_file_name, f.size_bytes FROM download_jobs j
+		j.selected_file_index, j.selected_file_name, f.size_bytes, j.media_file_id FROM download_jobs j
 		JOIN download_job_files f ON j.hash = f.download_hash AND j.selected_file_index = f.file_index
-		WHERE j.hash = ?`, hash).Scan(&value.hash, &value.status, &value.title, &value.year, &value.index, &value.name, &value.size)
+		WHERE j.hash = ?`, hash).Scan(&value.hash, &value.status, &value.title, &value.year,
+		&value.index, &value.name, &value.size, &value.mediaFileID)
 	return value, err
 }
 
-func (s *Service) Import(ctx context.Context, hash string, seed bool) error {
+func (s *Service) Import(ctx context.Context, hash string, seed bool) (err error) {
+	defer func() { err = mapFileError(err) }()
+	/*
+	 * Весь импорт удерживает общую блокировку файловых операций: от проверки
+	 * целевого пути до подтверждения записи в SQLite, сканирования и очистки
+	 * исходного каталога. Вложенное сканирование выполняется через
+	 * ScanLocked, поэтому не пытается повторно захватить ту же блокировку.
+	 */
+	release, gateErr := s.acquireGate(ctx)
+	if gateErr != nil {
+		return gateErr
+	}
+	defer release()
+	if s.RecoverLocked != nil {
+		if err := s.RecoverLocked(); err != nil {
+			return err
+		}
+	}
 	job, err := s.loadJob(hash)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && job.status != "ready" && job.status != "error" && job.status != "seeding") {
 		return notReady()
@@ -160,6 +207,17 @@ func (s *Service) Import(ctx context.Context, hash string, seed bool) error {
 		}
 	}
 	if torrent == nil {
+		/*
+		 * При потере HTTP-ответа torrent-remove Transmission мог уже удалить
+		 * задачу. Если импорт ранее был подтверждён (сохранён media_file_id),
+		 * это незавершённое завершение выполненного импорта, а не перенос:
+		 * проверяем файл медиатеки и безопасно доводим очистку staging и
+		 * обновление SQLite. Для действительно незавершённого переноса
+		 * media_file_id отсутствует, и возвращается TORRENT_NOT_FOUND.
+		 */
+		if job.status == "error" && job.mediaFileID.Valid {
+			return s.completeImportWithoutTorrent(ctx, job, paths, seed)
+		}
 		return &Error{"TORRENT_NOT_FOUND", "Задача не найдена в Transmission.", 404}
 	}
 	files, err := s.Client.ReadFiles(ctx, hash)
@@ -187,7 +245,7 @@ func (s *Service) Import(ctx context.Context, hash string, seed bool) error {
 	if err != nil {
 		return err
 	}
-	importError := s.runImport(ctx, job, paths, name, relative, moved, seed)
+	importError := mapFileError(s.runImport(ctx, job, paths, name, relative, moved, seed))
 	return s.recordImportResult(hash, operation, importError)
 }
 
@@ -309,7 +367,7 @@ func (s *Service) runImport(ctx context.Context, job job, paths directories, nam
 			return err
 		}
 	}
-	if err := s.Scan(); err != nil {
+	if err := s.scanUnderGate(); err != nil {
 		return err
 	}
 	// Длительный перенос и сканирование могли пережить отключение тома:
@@ -348,7 +406,13 @@ func (s *Service) runImport(ctx context.Context, job job, paths directories, nam
 	if err := removeOwnedDirectory(paths.downloads, name, job.hash); err != nil {
 		return err
 	}
-	status := "completed"
+	now := time.Now().UnixMilli()
+	// Связываем медиафайл с задачей до внешних операций завершения, чтобы
+	// ошибка RPC или отключение хранилища оставляли его под защитой.
+	if _, err := s.DB.Exec(`UPDATE download_jobs SET media_file_id = ?, updated_at = ?
+		WHERE hash = ? AND status = 'importing'`, fileID, now, job.hash); err != nil {
+		return err
+	}
 	if seed {
 		if err := s.checkMediaStorage(paths.media); err != nil {
 			return err
@@ -356,26 +420,163 @@ func (s *Service) runImport(ctx context.Context, job job, paths directories, nam
 		if err := s.Client.Action(ctx, "start", job.hash, false); err != nil {
 			return err
 		}
-		status = "seeding_library"
-	}
-	now := time.Now().UnixMilli()
-	if _, err := s.DB.Exec(`UPDATE download_jobs SET completed_at = ?, error_message = NULL,
-		media_file_id = ?, status = ?, updated_at = ? WHERE hash = ?`, now, fileID, status, now, job.hash); err != nil {
+		now = time.Now().UnixMilli()
+		_, err := s.DB.Exec(`UPDATE download_jobs SET completed_at = ?, error_message = NULL,
+			media_file_id = ?, status = 'seeding_library', updated_at = ? WHERE hash = ? AND status = 'importing'`,
+			now, fileID, now, job.hash)
 		return err
 	}
-	if !seed {
-		if err := s.checkMediaStorage(paths.media); err != nil {
-			return err
-		}
-		if err := s.checkMediaTree(filepath.Join(paths.media, stagingDirectory, job.hash)); err != nil {
-			return err
-		}
-		if err := removeStage(paths.media, job.hash); err != nil {
-			return err
-		}
-		return s.Client.Action(ctx, "remove", job.hash, false)
+	/*
+	 * Обычный импорт завершается только после подтверждённого удаления задачи
+	 * из Transmission и очистки служебной жёсткой ссылки. Пока торрент может
+	 * использовать staging-ссылку, статус остаётся незавершённым и файл
+	 * защищён от операций библиотеки.
+	 */
+	if err := s.checkMediaStorage(paths.media); err != nil {
+		return err
 	}
-	return nil
+	if err := s.checkMediaTree(filepath.Join(paths.media, stagingDirectory, job.hash)); err != nil {
+		return err
+	}
+	row, err := s.Client.inspectTorrent(ctx, job.hash)
+	if err != nil {
+		return err
+	}
+	if row != nil {
+		if err := s.Client.Action(ctx, "remove", job.hash, false); err != nil {
+			return err
+		}
+	}
+	if err := s.checkMediaStorage(paths.media); err != nil {
+		return err
+	}
+	if err := s.checkMediaTree(filepath.Join(paths.media, stagingDirectory, job.hash)); err != nil {
+		return err
+	}
+	if err := removeStage(paths.media, job.hash); err != nil {
+		return err
+	}
+	now = time.Now().UnixMilli()
+	_, err = s.DB.Exec(`UPDATE download_jobs SET completed_at = ?, error_message = NULL,
+		media_file_id = ?, status = 'completed', updated_at = ? WHERE hash = ? AND status = 'importing'`,
+		now, fileID, now, job.hash)
+	return err
+}
+
+func (s *Service) completeImportWithoutTorrent(ctx context.Context, job job, paths directories, seed bool) error {
+	paths, err := canonicalDirectories(paths)
+	if err != nil {
+		return err
+	}
+	name := fmt.Sprintf("%s (%d)", job.title, job.year)
+	if !localFileName(name) {
+		return &Error{"DOWNLOAD_TARGET_UNSAFE", "Некорректный путь к фильму.", 409}
+	}
+	_, fileID, err := s.confirmSavedImportedFile(paths.media, job)
+	if err != nil {
+		return err
+	}
+	// Перед очисткой убеждаемся, что торрент действительно отсутствует и в
+	// прямом запросе по hash, а не только в отфильтрованном списке состояния.
+	row, err := s.Client.inspectTorrent(ctx, job.hash)
+	if err != nil {
+		return err
+	}
+	if row != nil {
+		return &Error{"DOWNLOAD_CLEANUP_BLOCKED", "Торрент ещё присутствует в Transmission; очистка невозможна.", 409}
+	}
+	operation, err := s.beginImport(job, name, seed)
+	if err != nil {
+		return err
+	}
+	importError := mapFileError(s.finishConfirmedImport(job, paths, name, fileID))
+	return s.recordImportResult(job.hash, operation, importError)
+}
+
+func (s *Service) confirmSavedImportedFile(mediaRoot string, job job) (string, int64, error) {
+	unconfirmed := func(cause error) error {
+		err := &Error{"DOWNLOAD_IMPORT_UNCONFIRMED", "Импортированный файл не подтверждён в медиатеке; загрузка сохранена для ручной проверки или повторного импорта.", 503}
+		if cause != nil {
+			return fmt.Errorf("%w: %v", err, cause)
+		}
+		return err
+	}
+	if !job.mediaFileID.Valid {
+		return "", 0, unconfirmed(nil)
+	}
+	if err := s.checkMediaStorage(mediaRoot); err != nil {
+		return "", 0, err
+	}
+	var relative string
+	var size int64
+	var trashedAt sql.NullInt64
+	err := s.DB.QueryRow(`SELECT relative_path, size_bytes, trashed_at FROM media_files WHERE id = ?`,
+		job.mediaFileID.Int64).Scan(&relative, &size, &trashedAt)
+	if err != nil {
+		return "", 0, unconfirmed(err)
+	}
+	if trashedAt.Valid || size != job.size {
+		return "", 0, unconfirmed(nil)
+	}
+	name := filepath.FromSlash(relative)
+	if relative == "" || filepath.IsAbs(name) || !filepath.IsLocal(name) || name == "." {
+		return "", 0, unconfirmed(nil)
+	}
+	target := filepath.Join(mediaRoot, name)
+	if err := s.checkMediaTree(target); err != nil {
+		return "", 0, err
+	}
+	info, err := os.Lstat(target)
+	if err != nil {
+		return "", 0, unconfirmed(err)
+	}
+	if !info.Mode().IsRegular() || info.Size() != job.size {
+		return "", 0, unconfirmed(nil)
+	}
+	canonical, err := filepath.EvalSymlinks(target)
+	if err != nil {
+		return "", 0, unconfirmed(err)
+	}
+	if canonical != target {
+		return "", 0, unconfirmed(nil)
+	}
+	return filepath.ToSlash(relative), job.mediaFileID.Int64, nil
+}
+
+func (s *Service) finishConfirmedImport(job job, paths directories, name string, fileID int64) error {
+	if err := s.checkDownloadsStorage(paths.downloads); err != nil {
+		return err
+	}
+	if err := s.checkMediaStorage(paths.media); err != nil {
+		return err
+	}
+	if err := s.checkDownloadsTree(filepath.Join(paths.downloads, name)); err != nil {
+		return err
+	}
+	if err := removeOwnedDirectory(paths.downloads, name, job.hash); err != nil {
+		return err
+	}
+	now := time.Now().UnixMilli()
+	if _, err := s.DB.Exec(`UPDATE download_jobs SET media_file_id = ?, updated_at = ?
+		WHERE hash = ? AND status = 'importing'`, fileID, now, job.hash); err != nil {
+		return err
+	}
+	// Торрент уже подтверждён отсутствующим выше; только после проверки
+	// хранилища очищаем служебную staging-ссылку и фиксируем завершение.
+	if err := s.checkMediaStorage(paths.media); err != nil {
+		return err
+	}
+	if err := s.checkMediaTree(filepath.Join(paths.media, stagingDirectory, job.hash)); err != nil {
+		return err
+	}
+	if err := removeStage(paths.media, job.hash); err != nil {
+		return err
+	}
+	now = time.Now().UnixMilli()
+	_, err := s.DB.Exec(`UPDATE download_jobs SET completed_at = ?, error_message = NULL,
+		media_file_id = ?, status = 'completed', updated_at = ? WHERE hash = ? AND status = 'importing'`,
+		now, fileID, now, job.hash)
+	return err
 }
 
 func (s *Service) confirmImportedFile(mediaRoot, relative string, job job) (int64, error) {

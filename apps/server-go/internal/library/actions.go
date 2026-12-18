@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unicode"
 
@@ -60,7 +61,12 @@ func (s *service) saveMovie(id int64, input MovieInput) (any, error) {
 	if err := input.normalize(); err != nil {
 		return nil, err
 	}
-	err := s.transaction(func(tx *sql.Tx) error {
+	release, err := s.acquireGuardedOperation()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	err = s.transaction(func(tx *sql.Tx) error {
 		var movie sql.NullInt64
 		err := tx.QueryRow("SELECT movie_id FROM media_files WHERE id = ?", id).Scan(&movie)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -157,7 +163,42 @@ func (s *service) canonicalRoot() (string, error) {
 	if err := s.checkMediaStorage(root); err != nil {
 		return "", err
 	}
-	return filepath.EvalSymlinks(root)
+	resolved, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", mapFileError(err)
+	}
+	return resolved, nil
+}
+
+/*
+ * Ошибки файловой системы из-за нехватки места и прав должны доходить до
+ * пользователя понятным кодом и сообщением, а не превращаться в общий
+ * INTERNAL_ERROR. Исходная ошибка сохраняется в цепочке для журнала.
+ */
+func mapFileError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var known *apiError
+	if errors.As(err, &known) {
+		return err
+	}
+	switch {
+	case errors.Is(err, syscall.ENOSPC), errors.Is(err, syscall.EDQUOT):
+		return fmt.Errorf("%w: %v", &apiError{
+			"MEDIA_NO_SPACE",
+			"На диске медиатеки недостаточно свободного места. Освободите место и повторите операцию.",
+			507,
+		}, err)
+	case errors.Is(err, syscall.EACCES), errors.Is(err, syscall.EPERM):
+		return fmt.Errorf("%w: %v", &apiError{
+			"MEDIA_ACCESS_DENIED",
+			"Недостаточно прав для изменения файлов медиатеки. Проверьте владельца, права каталога и общую группу ReelShelf и Transmission.",
+			403,
+		}, err)
+	default:
+		return err
+	}
 }
 
 func inside(root, target string) bool {
@@ -177,14 +218,14 @@ func absolute(root, path string) string {
 func inspect(root string, file operationFile) (string, os.FileInfo, error) {
 	path, err := filepath.EvalSymlinks(absolute(root, file.path))
 	if err != nil {
-		return "", nil, err
+		return "", nil, mapFileError(err)
 	}
 	if !inside(root, path) {
 		return "", nil, &apiError{"PATH_OUTSIDE_MEDIA_ROOT", "Операция выходит за пределы медиатеки.", 400}
 	}
 	info, err := os.Stat(path)
 	if err != nil {
-		return "", nil, err
+		return "", nil, mapFileError(err)
 	}
 	if !info.Mode().IsRegular() || info.Size() != file.size {
 		return "", nil, &apiError{"MEDIA_FILE_CHANGED", "Файл изменился после сканирования. Запустите сканирование повторно.", 409}
@@ -197,7 +238,7 @@ func exists(path string) (bool, error) {
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
-	return err == nil, err
+	return err == nil, mapFileError(err)
 }
 
 type renamePreview struct {
@@ -218,7 +259,7 @@ func preview(root string, file operationFile, input MovieInput) (renamePreview, 
 	return result, err
 }
 
-func (s *service) rename(id int64, input MovieInput, previewOnly bool) (any, error) {
+func (s *service) rename(id int64, input MovieInput, previewOnly bool, operation int64) (any, error) {
 	if err := input.normalize(); err != nil {
 		return nil, err
 	}
@@ -247,14 +288,26 @@ func (s *service) rename(id int64, input MovieInput, previewOnly bool) (any, err
 	target := absolute(root, p.Target)
 	moved := p.Target != file.path
 	if moved {
+		if err := s.ensureMediaFileNotLinked(root, id, file, source, info); err != nil {
+			return nil, err
+		}
 		if err := s.checkMediaStorage(source); err != nil {
 			return nil, err
 		}
 		if err := s.checkMediaStorage(target); err != nil {
 			return nil, err
 		}
+	}
+	identity, err := identifyFile(info)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.prepareFileOperation(operation, id, file.path, p.Target, identity); err != nil {
+		return nil, err
+	}
+	if moved {
 		if err := mediafiles.Move(root, source, target); err != nil {
-			return nil, moveConflict(err)
+			return nil, mapFileError(moveConflict(err))
 		}
 	}
 	err = s.transaction(func(tx *sql.Tx) error {
@@ -267,11 +320,13 @@ func (s *service) rename(id int64, input MovieInput, previewOnly bool) (any, err
 			return err
 		}
 		mtime := info.ModTime()
-		_, err := tx.Exec(`UPDATE media_files SET relative_path = ?, display_name = ?, original_file_name = ?,
+		if _, err := tx.Exec(`UPDATE media_files SET relative_path = ?, display_name = ?, original_file_name = ?,
 			structure_status = 'valid', modified_at = ?, last_seen_at = ? WHERE id = ? AND trashed_at IS NULL`,
 			p.Target, fmt.Sprintf("%s (%d)", input.Title, input.Year), filepath.Base(target),
-			float64(mtime.Unix()*1000)+float64(mtime.Nanosecond())/1e6, now, id)
-		return err
+			float64(mtime.Unix()*1000)+float64(mtime.Nanosecond())/1e6, now, id); err != nil {
+			return err
+		}
+		return markOperationApplied(tx, operation)
 	})
 	if err != nil {
 		if moved {
@@ -293,13 +348,13 @@ func (s *service) rename(id int64, input MovieInput, previewOnly bool) (any, err
 	}
 	if moved {
 		if err := s.cleanParent(root, root, source); err != nil {
-			return nil, err
+			return nil, mapFileError(err)
 		}
 	}
 	return s.readFile(id)
 }
 
-func (s *service) moveToTrash(id int64) (any, error) {
+func (s *service) moveToTrash(id int64, operation int64) (any, error) {
 	file, err := s.operationFile(id, false)
 	if err != nil {
 		return nil, err
@@ -311,8 +366,11 @@ func (s *service) moveToTrash(id int64) (any, error) {
 	if err := s.checkMediaStorage(root); err != nil {
 		return nil, err
 	}
-	source, _, err := inspect(root, file)
+	source, info, err := inspect(root, file)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.ensureMediaFileNotLinked(root, id, file, source, info); err != nil {
 		return nil, err
 	}
 	now := time.Now().UnixMilli()
@@ -324,12 +382,25 @@ func (s *service) moveToTrash(id int64) (any, error) {
 	if err := s.checkMediaStorage(target); err != nil {
 		return nil, err
 	}
-	if err := mediafiles.Move(root, source, target); err != nil {
-		return nil, moveConflict(err)
+	identity, err := identifyFile(info)
+	if err != nil {
+		return nil, err
 	}
-	_, err = s.db.Exec(`UPDATE media_files SET original_relative_path = relative_path,
-		relative_path = ?, trash_relative_path = ?, trashed_at = ? WHERE id = ? AND trashed_at IS NULL`,
-		relative, relative, now, id)
+	if err := s.prepareFileOperation(operation, id, file.path, relative, identity); err != nil {
+		return nil, err
+	}
+	if err := mediafiles.Move(root, source, target); err != nil {
+		return nil, mapFileError(moveConflict(err))
+	}
+	err = s.transaction(func(tx *sql.Tx) error {
+		_, err := tx.Exec(`UPDATE media_files SET original_relative_path = relative_path,
+			relative_path = ?, trash_relative_path = ?, trashed_at = ? WHERE id = ? AND trashed_at IS NULL`,
+			relative, relative, now, id)
+		if err != nil {
+			return err
+		}
+		return markOperationApplied(tx, operation)
+	})
 	if err != nil {
 		if storageErr := s.checkMediaStorage(target); storageErr != nil {
 			return nil, partial("Файл перемещён в служебную корзину, но хранилище стало недоступно и автоматический откат не выполнен. Требуется ручная проверка.")
@@ -343,12 +414,12 @@ func (s *service) moveToTrash(id int64) (any, error) {
 		return nil, err
 	}
 	if err := s.cleanParent(root, root, source); err != nil {
-		return nil, err
+		return nil, mapFileError(err)
 	}
 	return s.trashState()
 }
 
-func (s *service) restore(id int64) (any, error) {
+func (s *service) restore(id int64, operation int64) (any, error) {
 	file, err := s.operationFile(id, true)
 	if err != nil {
 		return nil, err
@@ -377,12 +448,32 @@ func (s *service) restore(id int64) (any, error) {
 	if err := s.checkMediaStorage(target); err != nil {
 		return nil, err
 	}
-	if err := mediafiles.Move(root, source, target); err != nil {
-		return nil, moveConflict(err)
+	sourceInfo, err := os.Stat(source)
+	if err != nil {
+		return nil, mapFileError(err)
 	}
-	_, err = s.db.Exec(`UPDATE media_files SET relative_path = original_relative_path,
-		original_relative_path = NULL, trash_relative_path = NULL, trashed_at = NULL, last_seen_at = ?
-		WHERE id = ? AND trashed_at IS NOT NULL`, time.Now().UnixMilli(), id)
+	if err := s.ensureMediaFileNotLinked(root, id, file, source, sourceInfo); err != nil {
+		return nil, err
+	}
+	identity, err := identifyFile(sourceInfo)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.prepareFileOperation(operation, id, file.trash, file.original, identity); err != nil {
+		return nil, err
+	}
+	if err := mediafiles.Move(root, source, target); err != nil {
+		return nil, mapFileError(moveConflict(err))
+	}
+	err = s.transaction(func(tx *sql.Tx) error {
+		_, err := tx.Exec(`UPDATE media_files SET relative_path = original_relative_path,
+			original_relative_path = NULL, trash_relative_path = NULL, trashed_at = NULL, last_seen_at = ?
+			WHERE id = ? AND trashed_at IS NOT NULL`, time.Now().UnixMilli(), id)
+		if err != nil {
+			return err
+		}
+		return markOperationApplied(tx, operation)
+	})
 	if err != nil {
 		if storageErr := s.checkMediaStorage(target); storageErr != nil {
 			return nil, partial("Файл восстановлен на диске, но хранилище стало недоступно и автоматический откат не выполнен. Запустите сканирование после восстановления доступа.")
@@ -396,12 +487,12 @@ func (s *service) restore(id int64) (any, error) {
 		return nil, err
 	}
 	if err := s.cleanParent(root, root, source); err != nil {
-		return nil, err
+		return nil, mapFileError(err)
 	}
 	return s.readFile(id)
 }
 
-func (s *service) delete(id int64) (any, error) {
+func (s *service) delete(id int64, operation int64) (any, error) {
 	file, err := s.operationFile(id, true)
 	if err != nil {
 		return nil, err
@@ -423,16 +514,54 @@ func (s *service) delete(id int64) (any, error) {
 	if err := s.checkMediaStorage(target); err != nil {
 		return nil, err
 	}
-	if err := mediafiles.Delete(root, target); err != nil {
+	targetInfo, err := os.Stat(target)
+	if err != nil {
+		return nil, mapFileError(err)
+	}
+	if err := s.ensureMediaFileNotLinked(root, id, file, target, targetInfo); err != nil {
 		return nil, err
 	}
-	if _, err := s.db.Exec("DELETE FROM media_files WHERE id = ?", id); err != nil {
+	identity, err := identifyFile(targetInfo)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.prepareFileOperation(operation, id, file.trash, "", identity); err != nil {
+		return nil, err
+	}
+	if err := mediafiles.Delete(root, target); err != nil {
+		return nil, mapFileError(err)
+	}
+	err = s.transaction(func(tx *sql.Tx) error {
+		if _, err := tx.Exec("DELETE FROM media_files WHERE id = ?", id); err != nil {
+			return err
+		}
+		return markOperationApplied(tx, operation)
+	})
+	if err != nil {
 		return nil, partial("Файл удалён с диска, но запись осталась в базе. Запустите сканирование.")
 	}
 	if err := s.cleanParent(root, boundary, target); err != nil {
-		return nil, err
+		return nil, mapFileError(err)
 	}
 	return map[string]bool{"deleted": true}, nil
+}
+
+func (s *service) prepareFileOperation(operation, mediaID int64, source, target, identity string) error {
+	if operation <= 0 {
+		return nil
+	}
+	_, err := s.db.Exec(`UPDATE operation_history SET media_file_id = ?, source_path = ?,
+		target_path = ?, file_identity = ?, phase = 'prepared' WHERE id = ?`,
+		mediaID, filepath.ToSlash(source), filepath.ToSlash(target), identity, operation)
+	return err
+}
+
+func markOperationApplied(tx *sql.Tx, operation int64) error {
+	if operation <= 0 {
+		return nil
+	}
+	_, err := tx.Exec("UPDATE operation_history SET phase = 'db_applied' WHERE id = ?", operation)
+	return err
 }
 
 func (s *service) cleanParent(root, boundary, file string) error {
@@ -441,7 +570,7 @@ func (s *service) cleanParent(root, boundary, file string) error {
 		if err := s.checkMediaStorage(parent); err != nil {
 			return err
 		}
-		return mediafiles.RemoveEmptyDirectory(root, parent)
+		return mapFileError(mediafiles.RemoveEmptyDirectory(root, parent))
 	}
 	return nil
 }
@@ -457,12 +586,12 @@ func partial(message string) error {
 	return &apiError{"OPERATION_PARTIAL", message, 500}
 }
 
-func (s *service) withHistory(kind, title string, id int64, run func() (any, error)) (any, error) {
+func (s *service) withHistory(kind, title string, id int64, run func(operation int64) (any, error)) (any, error) {
 	operation, err := beginOperation(s.db, kind, title, strconv.FormatInt(id, 10))
 	if err != nil {
 		return nil, err
 	}
-	result, err := run()
+	result, err := run(operation)
 	var expected *apiError
 	switch {
 	case err == nil:

@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"time"
+
+	"reelshelf/server/internal/oplock"
 )
 
 type Service = service
@@ -15,7 +17,7 @@ func New(ctx context.Context, db *sql.DB, tmdb bool, notify func(string)) (*Serv
 		WHERE status = 'running'`, time.Now().UnixMilli()); err != nil {
 		return nil, err
 	}
-	return &service{db: db, ctx: ctx, tmdb: tmdb, events: notify}, nil
+	return &service{db: db, ctx: ctx, tmdb: tmdb, events: notify, gate: oplock.New()}, nil
 }
 
 func (s *service) Execute(action string, id int64, movie MovieInput) (any, error) {
@@ -33,24 +35,44 @@ func (s *service) Execute(action string, id int64, movie MovieInput) (any, error
 	case "read-file":
 		return s.readFile(id)
 	case "preview-rename":
-		return s.rename(id, movie, true)
+		return s.rename(id, movie, true, 0)
 	case "rename":
-		return s.withHistory("rename", "Переименование фильма", id, func() (any, error) {
-			return s.rename(id, movie, false)
+		release, err := s.acquireGuardedOperation()
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+		return s.withHistory("rename", "Переименование фильма", id, func(operation int64) (any, error) {
+			return s.rename(id, movie, false, operation)
 		})
 	case "trash":
-		return s.withHistory("trash", "Перемещение в корзину", id, func() (any, error) {
-			return s.moveToTrash(id)
+		release, err := s.acquireGuardedOperation()
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+		return s.withHistory("trash", "Перемещение в корзину", id, func(operation int64) (any, error) {
+			return s.moveToTrash(id, operation)
 		})
 	case "read-trash":
 		return s.trashState()
 	case "restore":
-		return s.withHistory("restore", "Восстановление фильма", id, func() (any, error) {
-			return s.restore(id)
+		release, err := s.acquireGuardedOperation()
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+		return s.withHistory("restore", "Восстановление фильма", id, func(operation int64) (any, error) {
+			return s.restore(id, operation)
 		})
 	case "delete":
-		return s.withHistory("delete", "Окончательное удаление", id, func() (any, error) {
-			return s.delete(id)
+		release, err := s.acquireGuardedOperation()
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+		return s.withHistory("delete", "Окончательное удаление", id, func(operation int64) (any, error) {
+			return s.delete(id, operation)
 		})
 	default:
 		return nil, errors.New("unknown library action")
@@ -78,3 +100,26 @@ func (s *service) WaitForScan() error {
 	// сигнала результат сканирования полностью определён.
 	return scan.err
 }
+
+/*
+ * WaitForScanLocked выполняет сканирование внутри уже удерживаемой общей
+ * блокировки. Он используется импортом загрузки: импорт должен атомарно
+ * удерживать блокировку от переноса файла до подтверждения записи в SQLite,
+ * а вызов обычного WaitForScan попытался бы повторно захватить ту же
+ * блокировку и создал бы взаимную блокировку.
+ */
+func (s *service) WaitForScanLocked() error {
+	if active := s.running(); active != nil {
+		<-active.done
+	}
+	scan, err := s.startLocked("scheduled")
+	if err != nil {
+		return err
+	}
+	<-scan.done
+	return scan.err
+}
+
+// Gate returns the shared filesystem-operation gate. Downloads use the same
+// gate so imports, scans and library mutations cannot overlap.
+func (s *service) Gate() *oplock.Gate { return s.gate }

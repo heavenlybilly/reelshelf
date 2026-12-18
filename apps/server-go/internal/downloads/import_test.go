@@ -23,7 +23,10 @@ type importTransmission struct {
 	hash, fileName, location string
 	size                     int64
 	present                  bool
+	failRemove               bool
+	failRemoveAfterDelete    bool
 	methods                  []string
+	onMethod                 func(string)
 }
 
 func (f *importTransmission) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -35,8 +38,14 @@ func (f *importTransmission) RoundTrip(req *http.Request) (*http.Response, error
 		return nil, err
 	}
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.methods = append(f.methods, rpc.Method)
+	hook := f.onMethod
+	f.mu.Unlock()
+	if hook != nil {
+		hook(rpc.Method)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	arguments := Object{}
 	switch rpc.Method {
 	case "session-get":
@@ -46,7 +55,9 @@ func (f *importTransmission) RoundTrip(req *http.Request) (*http.Response, error
 	case "torrent-get":
 		fields, _ := rpc.Arguments["fields"].([]any)
 		if _, byID := rpc.Arguments["ids"]; byID {
-			if slices.Contains(fields, any("files")) {
+			if !f.present {
+				arguments = Object{"torrents": []any{}}
+			} else if slices.Contains(fields, any("files")) {
 				arguments = Object{"torrents": []any{Object{
 					"files":      []any{Object{"name": f.fileName, "length": f.size, "bytes_completed": f.size}},
 					"file_stats": []any{Object{"priority": 1}},
@@ -70,7 +81,7 @@ func (f *importTransmission) RoundTrip(req *http.Request) (*http.Response, error
 		if location != "" && location != f.location {
 			from := filepath.Join(f.location, f.fileName)
 			to := filepath.Join(location, f.fileName)
-			if err := os.MkdirAll(location, 0777); err != nil {
+			if err := os.MkdirAll(filepath.Dir(to), 0777); err != nil {
 				return nil, err
 			}
 			if err := os.Rename(from, to); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -79,7 +90,13 @@ func (f *importTransmission) RoundTrip(req *http.Request) (*http.Response, error
 			f.location = location
 		}
 	case "torrent-remove":
+		if f.failRemove {
+			return nil, context.DeadlineExceeded
+		}
 		f.present = false
+		if f.failRemoveAfterDelete {
+			return nil, context.DeadlineExceeded
+		}
 	case "torrent-stop", "torrent-start":
 	}
 	body, err := json.Marshal(Object{"result": "success", "arguments": arguments})
@@ -109,6 +126,11 @@ type importFixture struct {
 
 func newImportFixture(t *testing.T, seed bool) *importFixture {
 	t.Helper()
+	return newImportFixtureWithName(t, seed, "Film (2016).mkv")
+}
+
+func newImportFixtureWithName(t *testing.T, seed bool, fileName string) *importFixture {
+	t.Helper()
 	db := openDownloadsTestDB(t)
 	downloads, media := t.TempDir(), t.TempDir()
 	downloads, err := filepath.EvalSymlinks(downloads)
@@ -121,9 +143,11 @@ func newImportFixture(t *testing.T, seed bool) *importFixture {
 	}
 	configureDownloadsPaths(t, db, downloads, media)
 	_, hash := makeTestTorrent(t, "movie.mkv", 5)
-	fileName := "Film (2016).mkv"
 	downloadDir := filepath.Join(downloads, "Film (2016)")
 	if err := os.MkdirAll(downloadDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(filepath.Join(downloadDir, fileName)), 0755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(downloadDir, fileName), []byte("video"), 0600); err != nil {

@@ -534,6 +534,16 @@ func (c *Client) ReadState(ctx context.Context, downloadsPath string, fresh bool
 	if err != nil {
 		return State{}, err
 	}
+	/*
+	 * Свободное место показываем по фактической файловой системе каталога
+	 * загрузок. Ответ Transmission free-space остаётся резервным на случай,
+	 * если путь ещё недоступен локальному процессу.
+	 */
+	if downloadsPath != "" {
+		if actual, actualErr := filesystemFreeSpace(downloadsPath); actualErr == nil {
+			freeBytes = actual
+		}
+	}
 	torrents := []Object{}
 	for _, raw := range array(list, "torrents") {
 		torrent := object(raw)

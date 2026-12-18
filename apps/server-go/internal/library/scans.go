@@ -13,24 +13,29 @@ import (
 	"time"
 
 	"reelshelf/server/internal/mediascan"
+	"reelshelf/server/internal/oplock"
 	"reelshelf/server/internal/reconciliation"
 	"reelshelf/server/internal/storage"
 )
 
 type activeScan struct {
-	id   int64
-	done chan struct{}
-	err  error
+	id        int64
+	done      chan struct{}
+	err       error
+	operation int64
+	root      string
 }
 
 type service struct {
-	db      *sql.DB
-	ctx     context.Context
-	tmdb    bool
-	mu      sync.Mutex
-	scan    *activeScan
-	events  func(string)
-	storage *storage.Guard
+	db          *sql.DB
+	ctx         context.Context
+	tmdb        bool
+	mu          sync.Mutex
+	scan        *activeScan
+	scanStartMu sync.Mutex
+	events      func(string)
+	storage     *storage.Guard
+	gate        *oplock.Gate
 }
 
 func (s *service) SetStorage(guard *storage.Guard) {
@@ -73,9 +78,90 @@ func (s *service) mediaRoot() (string, error) {
 	return root.String, err
 }
 
+/*
+ * Сканирование и любое изменение файлов медиатеки или их записей в SQLite
+ * выполняются под одной общей блокировкой. Блокировка удерживается от чтения
+ * настроек и обхода каталога до применения результата транзакцией SQLite и
+ * завершения операции, поэтому устаревший снимок файловой системы не может
+ * быть применён поверх уже выполненного переименования, переноса в корзину,
+ * восстановления, удаления или импорта.
+ */
+func (s *service) acquireOperation() (func(), error) {
+	if s.ctx.Err() != nil {
+		return nil, &apiError{"SERVER_STOPPING", "Сервер завершает работу.", 503}
+	}
+	release, err := s.gate.Acquire(s.ctx)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, &apiError{"SERVER_STOPPING", "Сервер завершает работу.", 503}
+		}
+		return nil, err
+	}
+	return release, nil
+}
+
+// acquireGuardedOperation захватывает общую блокировку и до начала новой
+// операции завершает отложенное восстановление, чтобы сканирование или
+// изменение файлов не увидели промежуточное состояние прерванной операции.
+func (s *service) acquireGuardedOperation() (func(), error) {
+	release, err := s.acquireOperation()
+	if err != nil {
+		return nil, err
+	}
+	if err := s.recoverPendingLocked(true); err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
+}
+
 func (s *service) start(trigger string) (*activeScan, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	if active := s.running(); active != nil {
+		return active, nil
+	}
+	// Не удерживаем scanStartMu во время ожидания общей блокировки:
+	// импорт, уже удерживающий её, вызывает WaitForScanLocked, которому нужен
+	// тот же scanStartMu. Иначе ожидание образовало бы взаимную блокировку.
+	release, err := s.acquireGuardedOperation()
+	if err != nil {
+		return nil, err
+	}
+	s.scanStartMu.Lock()
+	defer s.scanStartMu.Unlock()
+	if active := s.running(); active != nil {
+		release()
+		return active, nil
+	}
+	scan, err := s.prepareScan(trigger, release)
+	if err != nil {
+		release()
+		return nil, err
+	}
+	go s.perform(scan, scan.operation, scan.root, release)
+	return scan, nil
+}
+
+func (s *service) startLocked(trigger string) (*activeScan, error) {
+	if err := s.recoverPendingLocked(true); err != nil {
+		return nil, err
+	}
+	s.scanStartMu.Lock()
+	defer s.scanStartMu.Unlock()
+	if active := s.running(); active != nil {
+		return active, nil
+	}
+	if s.ctx.Err() != nil {
+		return nil, &apiError{"SERVER_STOPPING", "Сервер завершает работу.", 503}
+	}
+	scan, err := s.prepareScan(trigger, nil)
+	if err != nil {
+		return nil, err
+	}
+	go s.perform(scan, scan.operation, scan.root, nil)
+	return scan, nil
+}
+
+func (s *service) prepareScan(trigger string, release func()) (*activeScan, error) {
 	if s.ctx.Err() != nil {
 		return nil, &apiError{"SERVER_STOPPING", "Сервер завершает работу.", 503}
 	}
@@ -88,9 +174,6 @@ func (s *service) start(trigger string) (*activeScan, error) {
 	}
 	if err := s.checkMediaTree(root); err != nil {
 		return nil, err
-	}
-	if s.scan != nil {
-		return s.scan, nil
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -119,9 +202,10 @@ func (s *service) start(trigger string) (*activeScan, error) {
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-	scan := &activeScan{id: id, done: make(chan struct{})}
+	scan := &activeScan{id: id, done: make(chan struct{}), operation: operation, root: root}
+	s.mu.Lock()
 	s.scan = scan
-	go s.perform(scan, operation, root)
+	s.mu.Unlock()
 	return scan, nil
 }
 
@@ -131,7 +215,10 @@ func (s *service) running() *activeScan {
 	return s.scan
 }
 
-func (s *service) perform(scan *activeScan, operation int64, root string) {
+func (s *service) perform(scan *activeScan, operation int64, root string, release func()) {
+	if release != nil {
+		defer release()
+	}
 	var result mediascan.Result
 	var err error
 	code := "SCAN_FILE_UNAVAILABLE"

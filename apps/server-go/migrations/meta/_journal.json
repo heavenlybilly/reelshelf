@@ -113,6 +113,20 @@
       "when": 1797200002000,
       "tag": "0015_storage_mount_identities",
       "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "6",
+      "when": 1797200003000,
+      "tag": "0016_file_operation_intent",
+      "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "6",
+      "when": 1797200004000,
+      "tag": "0017_operation_file_identity",
+      "breakpoints": true
     }
   ]
 }

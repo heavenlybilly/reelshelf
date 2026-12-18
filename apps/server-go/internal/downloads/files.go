@@ -478,6 +478,81 @@ func (r directoryReservation) rollback() error {
 	return result
 }
 
+/*
+ * releaseOwnedReservation освобождает только пустую резервацию, созданную
+ * конкретной задачей (маркер с её hash). Если в каталоге появились файлы или
+ * владение не подтверждено, содержимое не удаляется.
+ */
+func releaseOwnedReservation(rootPath, name, hash string) error {
+	if err := validateOwnershipInput(name, hash); err != nil {
+		return err
+	}
+	root, err := openDownloadsRoot(rootPath)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	exists, err := validateOwnedDirectory(root, name)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return nil
+	}
+	owner, found, err := readOwnerMarker(root, name)
+	if err != nil {
+		return err
+	}
+	if !found || owner != hash {
+		return nil
+	}
+	empty, err := directoryEmptyBesideMarker(root, name)
+	if err != nil {
+		return err
+	}
+	if !empty {
+		return &Error{"DOWNLOAD_CLEANUP_REQUIRED", "Каталог резервирования задачи содержит файлы и не будет удалён автоматически.", 409}
+	}
+	marker := filepath.Join(name, ownerMarker)
+	if err := root.Remove(marker); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := root.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) &&
+		!errors.Is(err, syscall.ENOTEMPTY) && !errors.Is(err, syscall.EEXIST) {
+		return err
+	}
+	return nil
+}
+
+func ownedDirectoryPresent(rootPath, name, hash string) (bool, error) {
+	if !localFileName(name) || !torrentHash.MatchString(hash) {
+		return false, nil
+	}
+	root, err := openDownloadsRoot(rootPath)
+	if err != nil {
+		return false, err
+	}
+	defer root.Close()
+	info, err := root.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return false, nil
+	}
+	if err := checkedDirectory(root, name, false); err != nil {
+		return false, err
+	}
+	owner, found, err := readOwnerMarker(root, name)
+	if err != nil {
+		return false, err
+	}
+	return found && owner == hash, nil
+}
+
 func verifyOwnedDirectory(rootPath, name, hash string) (bool, error) {
 	if err := validateOwnershipInput(name, hash); err != nil {
 		return false, err

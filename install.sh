@@ -111,6 +111,9 @@ permission_hint() {
 can_write() {
     runuser -u "$1" -- bash -c 'test -r "$1" && test -w "$1" && test -x "$1" && f=$(mktemp "$1/.reelshelf-write.XXXXXX") && rm -- "$f"' _ "$2"
 }
+can_hardlink() {
+    runuser -u "$1" -- bash -c 'f=$(mktemp "$1/.reelshelf-link.XXXXXX") || exit 1; if ln -- "$f" "$f.link"; then rm -f -- "$f" "$f.link"; else rm -f -- "$f"; exit 1; fi' _ "$2"
+}
 prepare_dir() {
     local dir=$1 access=$2
     if [[ ! -d $dir ]]; then
@@ -136,7 +139,8 @@ prepare_dir() {
         fi
     fi
     if ! can_write "$ACCOUNT" "$dir"; then permission_hint "$dir"; die "Нет доступа на запись: $dir"; return 1; fi
-    say "OK: $ACCOUNT может читать и записывать $dir"
+    if ! can_hardlink "$ACCOUNT" "$dir"; then permission_hint "$dir"; die "Не удалось создать жёсткую ссылку в $dir. Проверьте права и тип файловой системы."; return 1; fi
+    say "OK: $ACCOUNT может читать, записывать и создавать жёсткие ссылки в $dir"
 }
 read_media_paths() {
     media_dir=''; download_dir=''
@@ -323,6 +327,7 @@ transmission_action() {
                 id "$local_account" >/dev/null || { die 'Пользователь не существует.'; return 1; }
                 usermod -aG "$ACCOUNT" "$local_account"
                 if [[ -d $download_dir ]] && ! can_write "$local_account" "$download_dir"; then permission_hint "$download_dir"; die 'Transmission не может записывать в каталог загрузок.'; return 1; fi
+                if [[ -d $download_dir ]] && ! can_hardlink "$local_account" "$download_dir"; then permission_hint "$download_dir"; die 'Transmission не может создавать жёсткие ссылки в каталоге загрузок.'; return 1; fi
                 configure_transmission_mount_guard
                 if confirm 'Перезапустить локальный transmission-daemon для применения группы?'; then systemctl restart transmission-daemon.service; fi
             fi
@@ -337,6 +342,7 @@ transmission_action() {
             id "$local_account" >/dev/null || { die 'Не удалось определить пользователя Transmission.'; return 1; }
             usermod -aG "$ACCOUNT" "$local_account"
             can_write "$local_account" "$download_dir" || { permission_hint "$download_dir"; die 'Transmission не может записывать в каталог загрузок.'; return 1; }
+            can_hardlink "$local_account" "$download_dir" || { permission_hint "$download_dir"; die 'Transmission не может создавать жёсткие ссылки в каталоге загрузок.'; return 1; }
             if [[ ! -d $download_dir/incomplete ]]; then install -d -o "$local_account" -g "$ACCOUNT" -m 2770 "$download_dir/incomplete"; fi
             can_write "$local_account" "$download_dir/incomplete" || { permission_hint "$download_dir/incomplete"; return 1; }
             settings=''
@@ -512,7 +518,9 @@ diagnose_action() {
         if (load_saved_paths || exit 1; for dir in "$db_dir" "$backup_dir" "$media_dir" "$download_dir"; do
             if [[ -d $dir ]]; then
                 stat -c '%A %U:%G (%u:%g) %n' "$dir" >&2
-                if id "$ACCOUNT" >/dev/null 2>&1 && can_write "$ACCOUNT" "$dir"; then say '  OK: запись доступна'; else say '  Ошибка доступа'; permission_hint "$dir"; fi
+                if id "$ACCOUNT" >/dev/null 2>&1 && can_write "$ACCOUNT" "$dir"; then
+                    if can_hardlink "$ACCOUNT" "$dir"; then say '  OK: запись и жёсткие ссылки доступны'; else say '  Ошибка: жёсткие ссылки недоступны'; permission_hint "$dir"; fi
+                else say '  Ошибка доступа'; permission_hint "$dir"; fi
             else say "Отсутствует: $dir"; fi
         done
         local daemon_user
