@@ -10,8 +10,6 @@ import {
 import {
   AlertTriangle,
   CheckCircle2,
-  ChevronLeft,
-  ChevronRight,
   FileQuestion,
   FileVideo2,
   FolderPen,
@@ -55,8 +53,8 @@ import {
   startLibraryScan,
 } from '../api/library';
 
-const CARD_PAGE_SIZE = 12;
-const TABLE_PAGE_SIZE = 10;
+const CARD_BATCH_SIZE = 18;
+const TABLE_BATCH_SIZE = 24;
 const maximumReleaseYear = new Date().getUTCFullYear() + 1;
 
 type LibraryFilter =
@@ -72,8 +70,11 @@ const library = ref<LibraryState>({
 });
 const error = ref('');
 const fileOperationRunning = ref(false);
+const librarySelectionMode = ref(false);
+const selectedLibraryIds = ref<Set<number>>(new Set());
 const loading = ref(true);
-const page = ref(1);
+const visibleCount = ref(CARD_BATCH_SIZE);
+const loadMoreSentinel = ref<HTMLElement | null>(null);
 const query = ref('');
 const savingMovie = ref(false);
 const selectedFileId = ref<number | null>(null);
@@ -86,6 +87,7 @@ const trash = ref<TrashState>({
   files: [],
 });
 const trashOpen = ref(false);
+const selectedTrashIds = ref<Set<number>>(new Set());
 const viewMode = ref<LibraryViewMode>(readInitialViewMode());
 const renamePreview = ref<FileRenamePreview | null>(null);
 const movieForm = reactive({
@@ -95,6 +97,7 @@ const movieForm = reactive({
   tmdbId: '',
 });
 let pollTimer: number | undefined;
+let loadMoreObserver: IntersectionObserver | undefined;
 
 const scanRunning = computed(() => library.value.scan?.status === 'running');
 const selectedFile = computed(() => {
@@ -102,6 +105,8 @@ const selectedFile = computed(() => {
     library.value.files.find((file) => file.id === selectedFileId.value) ?? null
   );
 });
+const selectedLibraryCount = computed(() => selectedLibraryIds.value.size);
+const selectedTrashCount = computed(() => selectedTrashIds.value.size);
 const filteredFiles = computed(() => {
   const normalizedQuery = query.value.trim().toLocaleLowerCase('ru-RU');
   const matches = library.value.files.filter((file) => {
@@ -132,17 +137,15 @@ const filteredFiles = computed(() => {
     return left.displayName.localeCompare(right.displayName, 'ru');
   });
 });
-const pageCount = computed(() => {
-  return Math.max(1, Math.ceil(filteredFiles.value.length / pageSize.value));
-});
-const pageSize = computed(() => {
-  return viewMode.value === 'cards' ? CARD_PAGE_SIZE : TABLE_PAGE_SIZE;
+const batchSize = computed(() => {
+  return viewMode.value === 'cards' ? CARD_BATCH_SIZE : TABLE_BATCH_SIZE;
 });
 const visibleFiles = computed(() => {
-  const offset = (page.value - 1) * pageSize.value;
-
-  return filteredFiles.value.slice(offset, offset + pageSize.value);
+  return filteredFiles.value.slice(0, visibleCount.value);
 });
+const hasMoreFiles = computed(
+  () => visibleFiles.value.length < filteredFiles.value.length,
+);
 const statusText = computed(() => {
   const scan = library.value.scan;
 
@@ -230,8 +233,22 @@ function readInitialViewMode(): LibraryViewMode {
 
 function setViewMode(mode: LibraryViewMode): void {
   viewMode.value = mode;
-  page.value = 1;
   window.localStorage.setItem('library-view-mode', mode);
+}
+
+function resetVisibleFiles(): void {
+  visibleCount.value = batchSize.value;
+}
+
+function loadMoreFiles(): void {
+  if (!hasMoreFiles.value) {
+    return;
+  }
+
+  visibleCount.value = Math.min(
+    filteredFiles.value.length,
+    visibleCount.value + batchSize.value,
+  );
 }
 
 function structureLabel(status: MediaStructureStatus): string {
@@ -399,6 +416,75 @@ async function moveSelectedFileToTrash(): Promise<void> {
   }
 }
 
+function toggleLibrarySelection(fileId: number): void {
+  const selected = new Set(selectedLibraryIds.value);
+
+  if (selected.has(fileId)) {
+    selected.delete(fileId);
+  } else {
+    selected.add(fileId);
+  }
+  selectedLibraryIds.value = selected;
+}
+
+function toggleAllFilteredFiles(): void {
+  const ids = filteredFiles.value.map((file) => file.id);
+  const allSelected = ids.every((id) => selectedLibraryIds.value.has(id));
+  const selected = new Set(selectedLibraryIds.value);
+
+  for (const id of ids) {
+    if (allSelected) {
+      selected.delete(id);
+    } else {
+      selected.add(id);
+    }
+  }
+
+  selectedLibraryIds.value = selected;
+}
+
+function closeLibrarySelection(): void {
+  librarySelectionMode.value = false;
+  selectedLibraryIds.value = new Set();
+}
+
+async function moveSelectedFilesToTrash(): Promise<void> {
+  const ids = [...selectedLibraryIds.value];
+
+  if (
+    ids.length === 0 ||
+    !window.confirm(
+      `Переместить выбранные фильмы в корзину (${ids.length})? Файлы можно будет восстановить.`,
+    )
+  ) {
+    return;
+  }
+
+  fileOperationRunning.value = true;
+  error.value = '';
+  const failed = new Set<number>();
+
+  for (const id of ids) {
+    try {
+      trash.value = await moveMediaFileToTrash(id);
+      library.value.files = library.value.files.filter(
+        (file) => file.id !== id,
+      );
+    } catch {
+      failed.add(id);
+    }
+  }
+
+  selectedLibraryIds.value = failed;
+  fileOperationRunning.value = false;
+
+  if (failed.size > 0) {
+    error.value = `Не удалось переместить в корзину ${failed.size} из ${ids.length} файлов. Они остались выбранными.`;
+  } else {
+    closeLibrarySelection();
+  }
+}
+
 async function restoreTrashItem(fileId: number): Promise<void> {
   fileOperationRunning.value = true;
   error.value = '';
@@ -441,6 +527,57 @@ async function deleteTrashItem(
     );
   } finally {
     fileOperationRunning.value = false;
+  }
+}
+
+function toggleTrashSelection(fileId: number): void {
+  const selected = new Set(selectedTrashIds.value);
+
+  if (selected.has(fileId)) {
+    selected.delete(fileId);
+  } else {
+    selected.add(fileId);
+  }
+  selectedTrashIds.value = selected;
+}
+
+function toggleAllTrashItems(): void {
+  selectedTrashIds.value =
+    selectedTrashIds.value.size === trash.value.files.length
+      ? new Set()
+      : new Set(trash.value.files.map((file) => file.id));
+}
+
+async function deleteSelectedTrashItems(): Promise<void> {
+  const ids = [...selectedTrashIds.value];
+
+  if (
+    ids.length === 0 ||
+    !window.confirm(
+      `Окончательно удалить выбранные файлы (${ids.length})? Это действие нельзя отменить.`,
+    )
+  ) {
+    return;
+  }
+
+  fileOperationRunning.value = true;
+  error.value = '';
+  const failed = new Set<number>();
+
+  for (const id of ids) {
+    try {
+      await permanentlyDeleteMediaFile(id);
+    } catch {
+      failed.add(id);
+    }
+  }
+
+  await refreshTrash();
+  selectedTrashIds.value = failed;
+  fileOperationRunning.value = false;
+
+  if (failed.size > 0) {
+    error.value = `Не удалось окончательно удалить ${failed.size} из ${ids.length} файлов. Они остались выбранными.`;
   }
 }
 
@@ -578,22 +715,43 @@ function readRequestError(requestError: unknown, fallback: string): string {
   return requestError instanceof Error ? requestError.message : fallback;
 }
 
-watch([query, sort, statusFilter], () => {
-  page.value = 1;
-});
+watch([query, sort, statusFilter, viewMode], resetVisibleFiles);
 
-watch(pageCount, (count) => {
-  if (page.value > count) {
-    page.value = count;
+watch(loadMoreSentinel, (element, previousElement) => {
+  if (previousElement) {
+    loadMoreObserver?.unobserve(previousElement);
+  }
+
+  if (element) {
+    loadMoreObserver?.observe(element);
   }
 });
 
 onMounted(() => {
+  if (typeof IntersectionObserver !== 'undefined') {
+    loadMoreObserver = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          loadMoreFiles();
+        }
+      },
+      {
+        rootMargin: '320px 0px',
+      },
+    );
+
+    if (loadMoreSentinel.value) {
+      loadMoreObserver.observe(loadMoreSentinel.value);
+    }
+  }
+
   void refreshLibrary();
   void refreshTrash();
 });
 
 onBeforeUnmount(() => {
+  loadMoreObserver?.disconnect();
+
   if (pollTimer !== undefined) {
     window.clearTimeout(pollTimer);
   }
@@ -604,15 +762,20 @@ onBeforeUnmount(() => {
   <section>
     <div class="page-heading library-heading">
       <div>
-        <p class="eyebrow">ЛОКАЛЬНАЯ КОЛЛЕКЦИЯ</p>
         <h1>Библиотека</h1>
-        <p class="page-description">
-          Фильмы и файлы из подключённого каталога медиатеки.
-        </p>
       </div>
-      <button
+      <RouterLink
+        v-if="!library.mediaConfigured"
         class="scan-button"
-        :disabled="!library.mediaConfigured || scanRunning || startingScan"
+        to="/settings"
+      >
+        <FolderOpen :size="17" />
+        Настроить медиатеку
+      </RouterLink>
+      <button
+        v-else
+        class="scan-button"
+        :disabled="scanRunning || startingScan"
         type="button"
         @click="scanLibrary"
       >
@@ -630,11 +793,7 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="library-summary">
-      <div class="library-summary-icon">
-        <FolderOpen :size="25" />
-      </div>
       <div>
-        <span class="library-summary-label">СОСТОЯНИЕ КАТАЛОГА</span>
         <strong>{{ statusText }}</strong>
         <span v-if="library.scan?.completedAt">
           Последнее сканирование {{ formatDate(library.scan.completedAt) }}
@@ -724,6 +883,18 @@ onBeforeUnmount(() => {
         Корзина
         <span>{{ trash.files.length }}</span>
       </button>
+      <button
+        class="secondary-button library-select-button"
+        type="button"
+        @click="
+          librarySelectionMode
+            ? closeLibrarySelection()
+            : (librarySelectionMode = true)
+        "
+      >
+        <CheckCircle2 :size="15" />
+        {{ librarySelectionMode ? 'Отменить выбор' : 'Выбрать фильмы' }}
+      </button>
       <div
         aria-label="Вид библиотеки"
         class="view-switcher"
@@ -752,6 +923,36 @@ onBeforeUnmount(() => {
           Таблица
         </button>
       </div>
+    </div>
+
+    <div
+      v-if="librarySelectionMode"
+      class="library-bulk-bar"
+    >
+      <strong>Выбрано: {{ selectedLibraryCount }}</strong>
+      <button
+        type="button"
+        @click="toggleAllFilteredFiles"
+      >
+        Выбрать все найденные
+      </button>
+      <button
+        class="library-bulk-danger"
+        :disabled="selectedLibraryCount === 0 || fileOperationRunning"
+        type="button"
+        @click="moveSelectedFilesToTrash"
+      >
+        <LoaderCircle
+          v-if="fileOperationRunning"
+          class="is-spinning"
+          :size="15"
+        />
+        <Trash2
+          v-else
+          :size="15"
+        />
+        Переместить в корзину
+      </button>
     </div>
 
     <div
@@ -816,9 +1017,20 @@ onBeforeUnmount(() => {
         v-for="file in visibleFiles"
         :key="file.id"
         class="movie-card"
+        :class="{ 'is-selected': selectedLibraryIds.has(file.id) }"
         type="button"
-        @click="selectFile(file)"
+        @click="
+          librarySelectionMode
+            ? toggleLibrarySelection(file.id)
+            : selectFile(file)
+        "
       >
+        <span
+          v-if="librarySelectionMode"
+          class="library-selection-indicator"
+        >
+          <CheckCircle2 :size="17" />
+        </span>
         <span class="movie-card-poster">
           <img
             v-if="file.movie?.posterPath"
@@ -831,8 +1043,7 @@ onBeforeUnmount(() => {
             v-else
             class="movie-card-placeholder"
           >
-            <ImageOff :size="28" />
-            <small>Нет постера</small>
+            <ImageOff :size="30" />
           </span>
           <span
             v-if="file.movie?.voteAverage"
@@ -841,23 +1052,17 @@ onBeforeUnmount(() => {
             <Star :size="12" />
             {{ file.movie.voteAverage.toFixed(1) }}
           </span>
-        </span>
-        <span class="movie-card-copy">
-          <strong>{{ file.movie?.localizedTitle ?? file.displayName }}</strong>
-          <span>
-            {{ file.movie?.releaseYear ?? 'Год не указан' }}
-            <template v-if="file.movie?.runtimeMinutes">
-              · {{ formatRuntime(file.movie.runtimeMinutes) }}
-            </template>
+          <span class="movie-card-copy">
+            <strong>
+              {{ file.movie?.localizedTitle ?? file.displayName }}
+            </strong>
+            <span>
+              {{ file.movie?.releaseYear ?? 'Год не указан' }}
+              <template v-if="file.movie?.runtimeMinutes">
+                · {{ formatRuntime(file.movie.runtimeMinutes) }}
+              </template>
+            </span>
           </span>
-          <small
-            v-if="
-              file.movie?.localizedTitle &&
-              file.movie.localizedTitle !== file.movie.originalTitle
-            "
-          >
-            {{ file.movie.originalTitle }}
-          </small>
         </span>
       </button>
     </div>
@@ -870,9 +1075,20 @@ onBeforeUnmount(() => {
         v-for="file in visibleFiles"
         :key="file.id"
         class="media-row"
+        :class="{ 'is-selected': selectedLibraryIds.has(file.id) }"
         type="button"
-        @click="selectFile(file)"
+        @click="
+          librarySelectionMode
+            ? toggleLibrarySelection(file.id)
+            : selectFile(file)
+        "
       >
+        <span
+          v-if="librarySelectionMode"
+          class="library-selection-indicator"
+        >
+          <CheckCircle2 :size="17" />
+        </span>
         <span class="media-file-thumbnail">
           <img
             v-if="file.movie?.posterPath"
@@ -919,29 +1135,21 @@ onBeforeUnmount(() => {
       </button>
     </div>
 
-    <nav
-      v-if="filteredFiles.length > pageSize"
-      aria-label="Страницы библиотеки"
-      class="library-pagination"
+    <div
+      v-if="hasMoreFiles"
+      :key="visibleCount"
+      ref="loadMoreSentinel"
+      aria-live="polite"
+      class="library-load-sentinel"
     >
-      <button
-        aria-label="Предыдущая страница"
-        :disabled="page === 1"
-        type="button"
-        @click="page -= 1"
-      >
-        <ChevronLeft :size="17" />
-      </button>
-      <span>Страница {{ page }} из {{ pageCount }}</span>
-      <button
-        aria-label="Следующая страница"
-        :disabled="page === pageCount"
-        type="button"
-        @click="page += 1"
-      >
-        <ChevronRight :size="17" />
-      </button>
-    </nav>
+      <LoaderCircle
+        class="is-spinning"
+        :size="18"
+      />
+      <span>
+        Показано {{ visibleFiles.length }} из {{ filteredFiles.length }}
+      </span>
+    </div>
 
     <div
       v-if="selectedFile"
@@ -954,7 +1162,6 @@ onBeforeUnmount(() => {
       >
         <div class="file-details-heading">
           <div>
-            <span>СВЕДЕНИЯ О ФАЙЛЕ</span>
             <h2>{{ selectedFile.displayName }}</h2>
           </div>
           <button
@@ -1316,10 +1523,41 @@ onBeforeUnmount(() => {
           v-else
           class="trash-list"
         >
+          <div class="trash-bulk-bar">
+            <button
+              type="button"
+              @click="toggleAllTrashItems"
+            >
+              {{
+                selectedTrashCount === trash.files.length
+                  ? 'Снять выбор'
+                  : 'Выбрать всё'
+              }}
+            </button>
+            <span>Выбрано: {{ selectedTrashCount }}</span>
+            <button
+              class="trash-delete-button"
+              :disabled="selectedTrashCount === 0 || fileOperationRunning"
+              type="button"
+              @click="deleteSelectedTrashItems"
+            >
+              <Trash2 :size="15" />
+              Удалить выбранные
+            </button>
+          </div>
           <article
             v-for="file in trash.files"
             :key="file.id"
+            :class="{ 'is-selected': selectedTrashIds.has(file.id) }"
           >
+            <button
+              :aria-label="`Выбрать ${file.displayName}`"
+              class="trash-select-toggle"
+              type="button"
+              @click="toggleTrashSelection(file.id)"
+            >
+              <CheckCircle2 :size="17" />
+            </button>
             <div>
               <strong>{{ file.displayName }}</strong>
               <span>{{ file.originalRelativePath }}</span>

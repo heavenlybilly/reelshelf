@@ -6,16 +6,17 @@
     "node": ">=24 <25"
   },
   "scripts": {
-    "dev": "pnpm --filter @reelshelf/contracts build && pnpm --parallel --filter @reelshelf/server --filter @reelshelf/web dev",
-    "build": "pnpm -r build",
+    "dev": "pnpm --filter @reelshelf/contracts build && pnpm --parallel --filter reelshelf --filter @reelshelf/web dev:app",
+    "dev:app": "go -C apps/server-go run ./cmd/reelshelf",
+    "start": "apps/server-go/dist/reelshelf",
+    "build": "pnpm --filter @reelshelf/web... build && go -C apps/server-go build -o dist/ ./cmd/reelshelf",
     "typecheck": "pnpm --filter @reelshelf/contracts build && pnpm -r typecheck",
-    "test": "pnpm --filter @reelshelf/contracts build && pnpm -r test",
-    "lint": "eslint .",
+    "test": "go -C apps/server-go test ./... && pnpm --filter @reelshelf/contracts build && pnpm -r test",
+    "lint": "eslint . && go -C apps/server-go vet ./...",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "test:e2e": "playwright test",
-    "db:generate": "pnpm --filter @reelshelf/server db:generate",
-    "db:migrate": "pnpm --filter @reelshelf/server db:migrate"
+    "db:migrate": "go -C apps/server-go run ./cmd/reelshelf migrate"
   },
   "devDependencies": {
     "@eslint/js": "^9.0.0",

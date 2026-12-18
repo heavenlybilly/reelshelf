@@ -1,55 +1,38 @@
-# Сборка приложения
-FROM node:24-bookworm-slim AS build
+FROM golang:1.25-bookworm AS backend
+WORKDIR /src
+COPY apps/server-go/go.mod apps/server-go/go.sum ./
+RUN go mod download
+COPY apps/server-go ./
+RUN go build -trimpath -o /reelshelf ./cmd/reelshelf
 
+FROM node:24-bookworm-slim AS frontend
 WORKDIR /app
+RUN corepack enable     && corepack prepare pnpm@11.25.0 --activate
 
-# Менеджер пакетов и инструменты для нативных зависимостей
-RUN corepack enable \
-    && corepack prepare pnpm@11.25.0 --activate
-
-COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
-COPY apps/server/package.json apps/server/package.json
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
 COPY apps/web/package.json apps/web/package.json
 COPY packages/contracts/package.json packages/contracts/package.json
+RUN pnpm --filter @reelshelf/web... install --frozen-lockfile
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-        python3 \
-        make \
-        g++ \
-    && rm -rf /var/lib/apt/lists/*
+COPY apps/web apps/web
+COPY packages/contracts packages/contracts
+RUN pnpm --filter @reelshelf/web... build
 
-RUN pnpm install --frozen-lockfile
-
-# Исходники, сборка и production-зависимости сервера
-COPY . .
-
-RUN pnpm build \
-    && pnpm --filter @reelshelf/server deploy --legacy --prod /runtime
-
-
-# Запуск приложения
-FROM node:24-bookworm-slim AS runtime
-
+FROM debian:bookworm-slim AS runtime
 WORKDIR /app
+ENV HOST=0.0.0.0     PORT=3000     DATABASE_PATH=/data/reelshelf.sqlite     REELSHELF_ROOT=/app
 
-ENV NODE_ENV=production \
-    HOST=0.0.0.0 \
-    PORT=3000 \
-    DATABASE_PATH=/data/reelshelf.sqlite
+RUN apt-get update     && apt-get install -y --no-install-recommends ca-certificates     && rm -rf /var/lib/apt/lists/*     && mkdir -p /data     && chown 1000:1000 /data
 
-COPY --from=build --chown=node:node /runtime ./apps/server
-COPY --from=build --chown=node:node /app/apps/web/dist ./apps/web/dist
+COPY --from=backend /reelshelf /usr/local/bin/reelshelf
+COPY --from=frontend /app/apps/web/dist ./apps/web/dist
+COPY apps/server-go/migrations/*.sql ./apps/server-go/migrations/
+COPY apps/server-go/migrations/meta/_journal.json ./apps/server-go/migrations/meta/_journal.json
 
-# Постоянные данные и запуск без root
-RUN mkdir -p /data \
-    && chown node:node /data
-
-USER node
+USER 1000:1000
 
 EXPOSE 3000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s     CMD ["/usr/local/bin/reelshelf", "healthcheck"]
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \
-    CMD ["node", "apps/server/dist/healthcheck.js"]
-
-CMD ["node", "apps/server/dist/index.js"]
+ENTRYPOINT ["/usr/local/bin/reelshelf"]
+CMD ["serve"]

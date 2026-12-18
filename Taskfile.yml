@@ -9,19 +9,31 @@ tasks:
       - task --list
 
   start:
-    desc: Собрать и запустить ReelShelf с Transmission
+    desc: Запустить ReelShelf с Transmission из локальных образов
     preconditions:
       - sh: test -f .env
         msg: Файл .env не найден. Создайте его из .env.example.
-      - sh: test -n "$(sed -n 's/^TRANSMISSION_PASSWORD=//p' .env)"
-        msg: Укажите TRANSMISSION_PASSWORD в .env.
-      - sh: test "$(sed -n 's/^TRANSMISSION_PASSWORD=//p' .env)" != "replace-with-a-long-random-password"
-        msg: Замените стандартный TRANSMISSION_PASSWORD в .env.
     cmds:
-      - docker compose up --build -d
+      - docker compose up --no-build -d
       - docker compose ps
 
-  stop:
+  rebuild:
+    desc: Пересобрать ReelShelf и запустить сервисы
+    preconditions:
+      - sh: test -f .env
+        msg: Файл .env не найден. Создайте его из .env.example.
+    cmds:
+      - docker compose build reelshelf
+      - docker compose up -d
+      - docker compose ps
+
+  prepare:
+    desc: Создать каталоги данных и показать требуемые права
+    cmds:
+      - mkdir -p data/media data/downloads data/backups data/watch
+      - echo "На Linux каталоги должны принадлежать ${PUID:-1000}:${PGID:-1000}"
+
+  down:
     desc: Остановить контейнеры, сохранив данные
     cmds:
       - docker compose down
@@ -52,6 +64,16 @@ tasks:
     cmds:
       - docker compose logs --follow --tail=200 transmission
 
+  app:cli:
+    desc: Открыть оболочку в контейнере ReelShelf
+    cmds:
+      - docker compose exec reelshelf sh
+
+  torrent:cli:
+    desc: Открыть оболочку в контейнере Transmission
+    cmds:
+      - docker compose exec transmission sh
+
   dev:
     desc: Запустить локальную разработку без Docker
     cmds:
@@ -68,3 +90,17 @@ tasks:
     desc: Запустить модульные тесты
     cmds:
       - pnpm test
+
+  backup:
+    desc: Создать проверенную резервную копию SQLite в data/backups
+    cmds:
+      - docker compose exec reelshelf /usr/local/bin/reelshelf backup
+
+  restore:
+    desc: Восстановить SQLite из BACKUP_FILE (ReelShelf будет остановлен)
+    requires:
+      vars: [BACKUP_FILE]
+    cmds:
+      - docker compose stop reelshelf
+      - docker compose run --rm -e RESTORE_PATH=/data/backups/{{base .BACKUP_FILE}} reelshelf restore
+      - docker compose up -d reelshelf

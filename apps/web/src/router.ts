@@ -33,6 +33,10 @@ export const router = createRouter({
       component: () => import('./views/SettingsView.vue'),
     },
     {
+      path: '/history',
+      component: () => import('./views/OperationsView.vue'),
+    },
+    {
       path: '/:pathMatch(.*)*',
       redirect: '/',
     },

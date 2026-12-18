@@ -2,6 +2,18 @@ import { flushPromises, mount } from '@vue/test-utils';
 import { afterEach, expect, it, vi } from 'vitest';
 import LibraryView from './LibraryView.vue';
 
+function mountLibrary() {
+  return mount(LibraryView, {
+    global: {
+      stubs: {
+        RouterLink: {
+          template: '<a><slot /></a>',
+        },
+      },
+    },
+  });
+}
+
 afterEach(() => {
   window.localStorage.clear();
   vi.unstubAllGlobals();
@@ -28,7 +40,7 @@ it('shows an empty library and offers manual scanning', async () => {
         ok: true,
       }),
   );
-  const wrapper = mount(LibraryView);
+  const wrapper = mountLibrary();
   await flushPromises();
 
   expect(wrapper.text()).toContain('Видеофайлы пока не найдены');
@@ -85,7 +97,7 @@ it('renders real media returned by the library API', async () => {
         ok: true,
       }),
   );
-  const wrapper = mount(LibraryView);
+  const wrapper = mountLibrary();
   await flushPromises();
 
   expect(wrapper.text()).toContain('Пример фильма');

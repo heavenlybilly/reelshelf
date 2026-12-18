@@ -10,7 +10,6 @@ const route = useRoute();
 const router = useRouter();
 const username = ref('admin');
 const password = ref('');
-const setupToken = ref('');
 const error = ref('');
 const isSubmitting = ref(false);
 const isSetup = computed(() => route.name === 'setup');
@@ -40,7 +39,6 @@ async function submit(): Promise<void> {
     if (isSetup.value) {
       await setup({
         password: password.value,
-        setupToken: setupToken.value,
         username: username.value,
       });
     } else {
@@ -111,30 +109,10 @@ async function submit(): Promise<void> {
           id="password"
           v-model="password"
           :autocomplete="isSetup ? 'new-password' : 'current-password'"
-          minlength="12"
           name="password"
           required
           type="password"
         />
-        <template v-if="isSetup">
-          <label for="setup-token">Код первоначальной настройки</label>
-          <input
-            id="setup-token"
-            v-model="setupToken"
-            autocomplete="off"
-            minlength="24"
-            name="setup-token"
-            required
-            type="password"
-          />
-          <p class="field-help">
-            Код находится в
-            <code>ADMIN_SETUP_TOKEN</code>
-            вашего файла
-            <code>.env</code>
-            .
-          </p>
-        </template>
         <p
           v-if="error"
           class="form-error"

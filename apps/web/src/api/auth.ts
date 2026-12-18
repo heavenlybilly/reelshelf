@@ -6,9 +6,7 @@ interface Credentials {
   username: string;
 }
 
-interface SetupCredentials extends Credentials {
-  setupToken: string;
-}
+type SetupCredentials = Credentials;
 
 const state = reactive<AuthState>({
   authenticated: false,

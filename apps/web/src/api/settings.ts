@@ -59,3 +59,28 @@ export async function saveMediaPath(
     }),
   );
 }
+
+export async function saveDownloadsPath(
+  downloadsPath: string,
+  revision: number,
+): Promise<Settings> {
+  const auth = useAuthState();
+
+  if (!auth.csrfToken) {
+    throw new Error('Отсутствует защитный токен сессии.');
+  }
+
+  return readSettingsResponse(
+    await fetch('/api/settings/downloads-path', {
+      body: JSON.stringify({
+        downloadsPath,
+        revision,
+      }),
+      headers: {
+        'content-type': 'application/json',
+        'x-csrf-token': auth.csrfToken,
+      },
+      method: 'PUT',
+    }),
+  );
+}

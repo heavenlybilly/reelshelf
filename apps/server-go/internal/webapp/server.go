@@ -1,0 +1,309 @@
+package webapp
+
+import (
+	"context"
+	"crypto/subtle"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"reelshelf/server/internal/downloads"
+	"reelshelf/server/internal/library"
+)
+
+type object = map[string]any
+
+type HTTPError struct {
+	Code, Message string
+	Status        int
+}
+
+func (e *HTTPError) Error() string { return e.Message }
+
+type Server struct {
+	config          Config
+	db              *sql.DB
+	library         *library.Service
+	transmission    *downloads.Service
+	tmdb            *metadata
+	authSlots       chan struct{}
+	dummyHash       string
+	activeMu        sync.Mutex
+	activeDownloads map[string]bool
+	ctx             context.Context
+	cancel          context.CancelFunc
+	background      sync.WaitGroup
+	tmdbQueue       chan struct{}
+	requestID       atomic.Uint64
+	mux             *http.ServeMux
+}
+
+func New(config Config, db *sql.DB) (*Server, error) {
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &Server{config: config, db: db, ctx: ctx, cancel: cancel, mux: http.NewServeMux(),
+		authSlots: make(chan struct{}, 4), activeDownloads: make(map[string]bool), tmdbQueue: make(chan struct{}, 1)}
+	settings, err := s.readSettings()
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	s.dummyHash, err = hashPassword("invalid-password-placeholder")
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	if _, err := db.Exec(`UPDATE operation_history SET status = 'error', completed_at = ?,
+		error_message = 'Операция прервана перезапуском сервера.' WHERE status = 'running'`, time.Now().UnixMilli()); err != nil {
+		cancel()
+		return nil, err
+	}
+	s.library, err = library.New(ctx, db, config.TMDBToken != "", func(_ string) {
+		select {
+		case s.tmdbQueue <- struct{}{}:
+		default:
+		}
+	})
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	if config.TMDBToken != "" {
+		s.tmdb = &metadata{db: db, token: config.TMDBToken, language: config.TMDBLanguage,
+			http: &http.Client{Timeout: config.TMDBTimeout, CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			}}}
+		s.background.Go(func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-s.tmdbQueue:
+					s.tmdb.matchPending(ctx)
+				}
+			}
+		})
+	}
+	if config.Transmission.BaseURL != "" {
+		s.transmission = &downloads.Service{DB: db, Client: downloads.NewClient(config.Transmission), Scan: s.library.WaitForScan}
+		if err := s.transmission.Prepare(); err != nil {
+			cancel()
+			s.background.Wait()
+			return nil, err
+		}
+		s.background.Go(func() { s.transmission.Watch(ctx) })
+	}
+	s.background.Go(func() { s.library.Schedule(time.Duration(settings.ScanIntervalSeconds) * time.Second) })
+	s.registerRoutes()
+	return s, nil
+}
+
+func (s *Server) Stop() { s.cancel() }
+
+func (s *Server) Drain() {
+	s.background.Wait()
+	s.library.Drain()
+}
+
+type requestContextKey int
+
+const (
+	requestIDKey requestContextKey = iota
+	sessionKey
+)
+
+func sessionFrom(r *http.Request) *session {
+	current, _ := r.Context().Value(sessionKey).(*session)
+	return current
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	ctx := context.WithValue(r.Context(), requestIDKey, fmt.Sprintf("req-%x", s.requestID.Add(1)))
+	r = r.WithContext(ctx)
+	path := r.URL.Path
+	public := path == "/api/auth/status" || path == "/api/auth/setup" || path == "/api/auth/login" ||
+		path == "/api/health" || path == "/api/health/live" || path == "/api/health/ready"
+	if strings.HasPrefix(path, "/api/auth/") {
+		w.Header().Set("Cache-Control", "no-store")
+	}
+	if s.ctx.Err() != nil && !strings.HasPrefix(path, "/api/health/") {
+		writeError(w, r, &HTTPError{"SERVER_STOPPING", "Сервер завершает работу.", 503})
+		return
+	}
+	isAPI := path == "/api" || strings.HasPrefix(path, "/api/")
+	html := !isAPI && r.Method == http.MethodGet && strings.Contains(r.Header.Get("Accept"), "text/html")
+	if (isAPI && !public) || path == "/api/auth/status" || html {
+		current, err := s.authenticate(r)
+		if err != nil {
+			writeError(w, r, err)
+			return
+		}
+		if isAPI && !public {
+			if current == nil {
+				writeError(w, r, authRequired())
+				return
+			}
+			switch r.Method {
+			case http.MethodGet, http.MethodHead, http.MethodOptions:
+			default:
+				token := r.Header.Get("X-CSRF-Token")
+				if token == "" || subtle.ConstantTimeCompare([]byte(tokenHash(token)), []byte(current.CSRFHash)) != 1 {
+					writeError(w, r, &HTTPError{"CSRF_INVALID", "Проверка безопасности запроса не пройдена.", 403})
+					return
+				}
+			}
+		} else if html && current == nil && path != "/login" && path != "/setup" {
+			redirect := strings.ReplaceAll(url.QueryEscape(r.URL.RequestURI()), "+", "%20")
+			http.Redirect(w, r, "/login?redirect="+redirect, http.StatusFound)
+			return
+		}
+		if current != nil {
+			r = r.WithContext(context.WithValue(ctx, sessionKey, current))
+		}
+	}
+	s.mux.ServeHTTP(w, r)
+}
+
+type endpoint func(http.ResponseWriter, *http.Request) (any, error)
+
+func (s *Server) route(pattern string, status int, handle endpoint) {
+	s.mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+		data, err := handle(w, r)
+		if err != nil {
+			writeError(w, r, err)
+			return
+		}
+		writeJSON(w, status, data)
+	})
+}
+
+func writeJSON(w http.ResponseWriter, status int, data any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(data)
+}
+
+func writeError(w http.ResponseWriter, r *http.Request, err error) {
+	public := HTTPError{"INTERNAL_ERROR", "Внутренняя ошибка сервера.", 500}
+	var local *HTTPError
+	var lib *library.APIError
+	var transfer *downloads.Error
+	switch {
+	case errors.As(err, &local):
+		public = *local
+	case errors.As(err, &lib):
+		public = HTTPError{lib.Code, lib.Message, lib.Status}
+	case errors.As(err, &transfer):
+		public = HTTPError{transfer.Code, transfer.Message, transfer.Status}
+	}
+	id, _ := r.Context().Value(requestIDKey).(string)
+	if public.Status >= 500 {
+		slog.Error("request failed", "code", public.Code, "requestId", id)
+	}
+	writeJSON(w, public.Status, object{"error": object{"code": public.Code, "message": public.Message, "requestId": id}})
+}
+
+func invalidRequest() error {
+	return &HTTPError{"VALIDATION_ERROR", "Параметры запроса не прошли проверку.", 400}
+}
+
+func notFound() error {
+	return &HTTPError{"NOT_FOUND", "Ресурс не найден.", 404}
+}
+
+func decode(w http.ResponseWriter, r *http.Request, target any) error {
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err := decoder.Decode(target); err != nil {
+		return invalidRequest()
+	}
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		return invalidRequest()
+	}
+	return nil
+}
+
+func positiveID(value string) (int64, error) {
+	n, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || n <= 0 {
+		return 0, invalidRequest()
+	}
+	return n, nil
+}
+
+func (s *Server) static(w http.ResponseWriter, r *http.Request) {
+	path := r.URL.Path
+	if (r.Method != http.MethodGet && r.Method != http.MethodHead) ||
+		path == "/api" || strings.HasPrefix(path, "/api/") {
+		writeError(w, r, notFound())
+		return
+	}
+	if name := strings.TrimPrefix(path, "/"); name != "" && filepath.IsLocal(name) {
+		target := filepath.Join(s.config.Assets, name)
+		if info, err := os.Stat(target); err == nil && info.Mode().IsRegular() {
+			http.ServeFile(w, r, target)
+			return
+		}
+	}
+	if !strings.Contains(path, ".") {
+		index := filepath.Join(s.config.Assets, "index.html")
+		if _, err := os.Stat(index); err == nil {
+			file, err := os.Open(index)
+			if err == nil {
+				defer file.Close()
+				info, err := file.Stat()
+				if err == nil {
+					http.ServeContent(w, r, "index.html", info.ModTime(), file)
+					return
+				}
+			}
+		}
+	}
+	writeError(w, r, notFound())
+}
+
+func (s *Server) registerRoutes() {
+	s.route("GET /api/auth/status", 200, s.authStatus)
+	s.route("POST /api/auth/setup", 200, func(w http.ResponseWriter, r *http.Request) (any, error) {
+		return s.authenticateCredentials(w, r, true)
+	})
+	s.route("POST /api/auth/login", 200, func(w http.ResponseWriter, r *http.Request) (any, error) {
+		return s.authenticateCredentials(w, r, false)
+	})
+	s.route("POST /api/auth/logout", 200, s.logout)
+	s.route("GET /api/health/live", 200, func(http.ResponseWriter, *http.Request) (any, error) {
+		return object{"status": "alive"}, nil
+	})
+	s.route("GET /api/health", 200, func(http.ResponseWriter, *http.Request) (any, error) {
+		_, err := s.readSettings()
+		return object{"status": "ok", "service": "reelshelf", "database": "ok"}, err
+	})
+	s.mux.HandleFunc("GET /api/health/ready", s.readiness)
+	s.route("GET /api/settings", 200, func(http.ResponseWriter, *http.Request) (any, error) {
+		return s.readSettings()
+	})
+	s.route("PUT /api/settings/media-path", 200, s.changePath(true))
+	s.route("PUT /api/settings/downloads-path", 200, s.changePath(false))
+	s.route("GET /api/operations", 200, func(http.ResponseWriter, *http.Request) (any, error) {
+		var rows string
+		err := s.db.QueryRow(`SELECT json_object('operations', json_group_array(json_object(
+			'id', id, 'type', type, 'title', title, 'target', target, 'status', status, 'errorMessage', error_message,
+			'createdAt', strftime('%Y-%m-%dT%H:%M:%fZ', created_at/1000.0, 'unixepoch'),
+			'completedAt', strftime('%Y-%m-%dT%H:%M:%fZ', completed_at/1000.0, 'unixepoch'))))
+			FROM (SELECT * FROM operation_history ORDER BY created_at DESC, id DESC LIMIT 100)`).Scan(&rows)
+		return json.RawMessage(rows), err
+	})
+	s.registerLibrary()
+	s.registerDownloads()
+	s.mux.HandleFunc("/", s.static)
+}

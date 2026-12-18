@@ -9,7 +9,7 @@ import {
 } from 'lucide-vue-next';
 import { useQuery } from '@tanstack/vue-query';
 import { fetchHealth, fetchReadiness } from '@/api/health';
-import { loadSettings, saveMediaPath } from '@/api/settings';
+import { loadSettings, saveDownloadsPath, saveMediaPath } from '@/api/settings';
 import Button from '@/components/ui/button/Button.vue';
 
 const { data, isPending, isError, isFetching, refetch } = useQuery({
@@ -38,11 +38,25 @@ const mediaPath = ref('');
 const mediaPathError = ref('');
 const mediaPathSaved = ref('');
 const savingMediaPath = ref(false);
+const downloadsPath = ref('');
+const downloadsPathError = ref('');
+const downloadsPathSaved = ref('');
+const savingDownloadsPath = ref(false);
 
 watch(
   () => settings.data.value?.mediaPath,
   (value) => {
     mediaPath.value = value ?? '';
+  },
+  {
+    immediate: true,
+  },
+);
+
+watch(
+  () => settings.data.value?.downloadsPath,
+  (value) => {
+    downloadsPath.value = value ?? '';
   },
   {
     immediate: true,
@@ -72,6 +86,35 @@ async function submitMediaPath(): Promise<void> {
       error instanceof Error ? error.message : 'Не удалось сохранить каталог.';
   } finally {
     savingMediaPath.value = false;
+  }
+}
+
+async function submitDownloadsPath(): Promise<void> {
+  const revision = settings.data.value?.revision;
+
+  if (!revision) {
+    downloadsPathError.value = 'Не удалось получить текущие настройки.';
+
+    return;
+  }
+
+  savingDownloadsPath.value = true;
+  downloadsPathError.value = '';
+  downloadsPathSaved.value = '';
+
+  try {
+    const updated = await saveDownloadsPath(downloadsPath.value, revision);
+    downloadsPath.value = updated.downloadsPath ?? '';
+    downloadsPathSaved.value =
+      'Каталог загрузок сохранён и доступен приложению.';
+    await settings.refetch();
+  } catch (error) {
+    downloadsPathError.value =
+      error instanceof Error
+        ? error.message
+        : 'Не удалось сохранить каталог загрузок.';
+  } finally {
+    savingDownloadsPath.value = false;
   }
 }
 
@@ -137,120 +180,163 @@ const refreshIconClasses = computed(() => {
   <section>
     <div class="page-heading">
       <div>
-        <p class="eyebrow">ПОД КАПОТОМ</p>
         <h1>Настройки</h1>
-        <p class="page-description">
-          Ваш сервер и подключения — всё в одном месте.
-        </p>
       </div>
     </div>
-    <div class="section-heading">
-      <h2>Система</h2>
-      <span>Состояние подключения</span>
-    </div>
-    <div
-      aria-live="polite"
-      class="settings-panel"
-    >
-      <div class="settings-icon">
-        <Server :size="24" />
-      </div>
-      <div class="settings-copy">
-        <h2>Сервер и база данных</h2>
-        <p>{{ connectionStatus }}</p>
-        <span
-          class="status-tag"
-          :class="statusClasses"
+    <div class="settings-list">
+      <section class="settings-group">
+        <header>
+          <h2>Хранилище</h2>
+          <p>Где ReelShelf читает и сохраняет фильмы.</p>
+        </header>
+        <form
+          class="settings-row settings-path-row"
+          @submit.prevent="submitMediaPath"
         >
-          <span />
-          {{ statusLabel }}
-        </span>
-      </div>
-      <Button
-        :disabled="isFetching || readiness.isFetching.value"
-        @click="refreshStatus"
-      >
-        <RefreshCw
-          :class="refreshIconClasses"
-          :size="16"
-        />
-        Проверить соединение
-      </Button>
-    </div>
-    <div class="section-heading settings-section">
-      <h2>Подключения</h2>
-      <span>Следующий этап</span>
-    </div>
-    <div class="connection-grid">
-      <article class="connection-card media-path-card">
-        <div class="connection-top">
-          <span class="feature-icon">
-            <FolderOpen :size="22" />
+          <span class="settings-row-icon">
+            <FolderOpen :size="19" />
           </span>
-          <span class="soft-badge">Диагностика</span>
-        </div>
-        <h3>Каталог медиатеки</h3>
-        <p>{{ mediaStatus }}</p>
-        <form @submit.prevent="submitMediaPath">
-          <label for="media-path">Абсолютный путь</label>
-          <div class="media-path-control">
-            <input
-              id="media-path"
-              v-model="mediaPath"
-              autocomplete="off"
-              placeholder="/mnt/storage/movies"
-              required
-              type="text"
-            />
-            <Button
-              :disabled="savingMediaPath || settings.isPending.value"
-              type="submit"
-            >
-              {{ savingMediaPath ? 'Проверяем…' : 'Сохранить' }}
-            </Button>
+          <div class="settings-row-copy">
+            <label for="media-path">Медиатека</label>
+            <p>{{ mediaStatus }}</p>
           </div>
+          <input
+            id="media-path"
+            v-model="mediaPath"
+            autocomplete="off"
+            placeholder="/mnt/storage/movies"
+            required
+            type="text"
+          />
+          <Button
+            :disabled="savingMediaPath || settings.isPending.value"
+            type="submit"
+          >
+            {{ savingMediaPath ? 'Проверяем…' : 'Сохранить' }}
+          </Button>
           <p
             v-if="mediaPathError"
-            class="form-message form-message--error"
+            class="form-message form-message--error settings-row-message"
             role="alert"
           >
             {{ mediaPathError }}
           </p>
           <p
             v-if="mediaPathSaved"
-            class="form-message form-message--success"
+            class="form-message form-message--success settings-row-message"
           >
             {{ mediaPathSaved }}
           </p>
         </form>
-      </article>
-      <article class="connection-card">
-        <div class="connection-top">
-          <span class="feature-icon">
-            <PlugZap :size="22" />
+
+        <form
+          class="settings-row settings-path-row"
+          @submit.prevent="submitDownloadsPath"
+        >
+          <span class="settings-row-icon">
+            <FolderOpen :size="19" />
           </span>
-          <span class="soft-badge">Внутренний сервис</span>
+          <div class="settings-row-copy">
+            <label for="downloads-path">Загрузки</label>
+            <p>Каталог для новых фильмов.</p>
+          </div>
+          <input
+            id="downloads-path"
+            v-model="downloadsPath"
+            autocomplete="off"
+            placeholder="/var/cache/reelshelf/downloads"
+            required
+            type="text"
+          />
+          <Button
+            :disabled="savingDownloadsPath || settings.isPending.value"
+            type="submit"
+          >
+            {{ savingDownloadsPath ? 'Проверяем…' : 'Сохранить' }}
+          </Button>
+          <p
+            v-if="downloadsPathError"
+            class="form-message form-message--error settings-row-message"
+            role="alert"
+          >
+            {{ downloadsPathError }}
+          </p>
+          <p
+            v-if="downloadsPathSaved"
+            class="form-message form-message--success settings-row-message"
+          >
+            {{ downloadsPathSaved }}
+          </p>
+        </form>
+      </section>
+
+      <section class="settings-group">
+        <header>
+          <h2>Сервисы</h2>
+          <p>Подключения, которые используются приложением.</p>
+        </header>
+        <div
+          aria-live="polite"
+          class="settings-row"
+        >
+          <span class="settings-row-icon">
+            <Server :size="19" />
+          </span>
+          <div class="settings-row-copy">
+            <strong>ReelShelf</strong>
+            <p>{{ connectionStatus }}</p>
+          </div>
+          <span
+            class="status-tag settings-row-status"
+            :class="statusClasses"
+          >
+            <span />
+            {{ statusLabel }}
+          </span>
+          <button
+            aria-label="Проверить соединение"
+            class="settings-refresh"
+            :disabled="isFetching || readiness.isFetching.value"
+            type="button"
+            @click="refreshStatus"
+          >
+            <RefreshCw
+              :class="refreshIconClasses"
+              :size="16"
+            />
+          </button>
         </div>
-        <h3>Transmission</h3>
-        <p>RPC-подключение для загрузок управляется сервером ReelShelf.</p>
-      </article>
+        <div class="settings-row">
+          <span class="settings-row-icon">
+            <PlugZap :size="19" />
+          </span>
+          <div class="settings-row-copy">
+            <strong>Transmission</strong>
+            <p>Управляет загрузкой torrent-файлов.</p>
+          </div>
+          <span class="settings-row-note">Настраивается через .env</span>
+        </div>
+        <div class="settings-row">
+          <span class="settings-row-icon settings-row-icon--tmdb">TM</span>
+          <div class="settings-row-copy">
+            <strong>TMDB</strong>
+            <p>Карточки, постеры и сведения о фильмах.</p>
+          </div>
+          <a
+            class="settings-external"
+            href="https://www.themoviedb.org"
+            rel="noreferrer"
+            target="_blank"
+          >
+            Открыть
+            <ExternalLink :size="14" />
+          </a>
+        </div>
+        <p class="tmdb-note">
+          This product uses the TMDB API but is not endorsed or certified by
+          TMDB.
+        </p>
+      </section>
     </div>
-    <div class="section-heading settings-section">
-      <h2>Источники данных</h2>
-      <span>Сведения и идентификаторы</span>
-    </div>
-    <article class="tmdb-attribution">
-      <a
-        href="https://www.themoviedb.org"
-        rel="noreferrer"
-        target="_blank"
-      >
-        TMDB
-        <ExternalLink :size="14" />
-      </a>
-      <p>
-        This product uses the TMDB API but is not endorsed or certified by TMDB.
-      </p>
-    </article>
   </section>
 </template>

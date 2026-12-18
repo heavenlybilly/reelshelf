@@ -1,0 +1,1 @@
+ALTER TABLE `download_jobs` ADD `import_keep_seeding` integer DEFAULT false NOT NULL;

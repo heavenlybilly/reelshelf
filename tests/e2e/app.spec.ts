@@ -19,10 +19,7 @@ test.beforeEach(async ({ page }, testInfo) => {
 
   if (auth.setupRequired) {
     await page.request.post('/api/auth/setup', {
-      data: {
-        ...credentials,
-        setupToken: 'e2e-setup-token-with-32-characters',
-      },
+      data: credentials,
     });
   } else if (!auth.authenticated) {
     await page.request.post('/api/auth/login', {
@@ -36,9 +33,6 @@ test('initial setup creates the administrator', async ({ page }) => {
   await expect(page).toHaveURL(/\/setup$/);
   await page.getByLabel('Имя пользователя').fill(credentials.username);
   await page.getByLabel('Пароль').fill(credentials.password);
-  await page
-    .getByLabel('Код первоначальной настройки')
-    .fill('e2e-setup-token-with-32-characters');
   await page
     .getByRole('button', {
       name: 'Создать администратора',
@@ -99,15 +93,23 @@ test('library fits desktop and mobile screens', async ({ page }) => {
     height: 844,
   });
   await expect(
-    page.getByRole('button', {
-      name: 'Сканировать',
+    page.getByRole('link', {
+      name: 'Настроить медиатеку',
     }),
   ).toBeVisible();
-  expect(
-    await page.evaluate(
-      () => document.documentElement.scrollWidth <= window.innerWidth,
-    ),
-  ).toBe(true);
+  const overflowingElements = await page.evaluate(() =>
+    [...document.querySelectorAll<HTMLElement>('body *')]
+      .filter(
+        (element) => element.getBoundingClientRect().right > window.innerWidth,
+      )
+      .map((element) => ({
+        className: element.className,
+        right: Math.round(element.getBoundingClientRect().right),
+        tag: element.tagName,
+      }))
+      .slice(0, 10),
+  );
+  expect(overflowingElements).toEqual([]);
   await page.screenshot({
     path: 'test-results/library-mobile.png',
     fullPage: true,
@@ -121,7 +123,171 @@ test('library fits desktop and mobile screens', async ({ page }) => {
   await expect(page.getByText('API доступен. SQLite работает.')).toBeVisible();
 });
 
+test('previews torrent files before starting a download', async ({ page }) => {
+  await page.route('**/api/downloads', async (route) => {
+    await route.fulfill({
+      json: {
+        connection: {
+          freeSpaceBytes: 4_294_967_296,
+          message: 'Transmission подключён.',
+          staleSince: null,
+          status: 'connected',
+          version: '4.1.4',
+        },
+        torrents: [],
+      },
+      status: 200,
+    });
+  });
+  await page.route('**/api/downloads/preview', async (route) => {
+    await route.fulfill({
+      json: {
+        files: [
+          {
+            index: 0,
+            isVideo: true,
+            name: 'release/movie.mkv',
+            sizeBytes: 2_147_483_648,
+          },
+          {
+            index: 1,
+            isVideo: false,
+            name: 'release/readme.txt',
+            sizeBytes: 1024,
+          },
+        ],
+        infoHash: 'a'.repeat(40),
+        name: 'release',
+        suggestedFileIndex: 0,
+        totalSizeBytes: 2_147_484_672,
+      },
+      status: 200,
+    });
+  });
+
+  await page.goto('/downloads');
+  await page
+    .getByRole('button', {
+      name: 'Добавить фильм',
+    })
+    .first()
+    .click();
+  await page.getByLabel('Оригинальное название').fill('Example Movie');
+  await page.getByLabel('Год').fill('2026');
+  await page.locator('input[type="file"]').setInputFiles({
+    buffer: Buffer.from('torrent'),
+    mimeType: 'application/x-bittorrent',
+    name: 'example.torrent',
+  });
+
+  await expect(
+    page
+      .getByText('release/movie.mkv', {
+        exact: true,
+      })
+      .first(),
+  ).toBeVisible();
+  await expect(page.getByText('release/readme.txt')).toBeVisible();
+  await expect(page.getByText('Example Movie (2026).ext')).toBeVisible();
+  await expect(
+    page.getByRole('button', {
+      name: 'Начать загрузку',
+    }),
+  ).toBeEnabled();
+  await page.screenshot({
+    fullPage: true,
+    path: 'test-results/download-preview.png',
+  });
+});
+
+test('shows one state when the queue fails', async ({ page }) => {
+  await page.route('**/api/downloads', (route) =>
+    route.fulfill({
+      json: null,
+    }),
+  );
+  await page.goto('/downloads');
+  await expect(
+    page.getByText('Сервер вернул неизвестный формат загрузок.'),
+  ).toBeVisible();
+  await expect(page.locator('.download-empty')).toHaveCount(1);
+  await expect(page.getByText('Очередь пуста')).toHaveCount(0);
+  await expect(page.getByText('Подключение не настроено')).toHaveCount(0);
+
+  await page.unroute('**/api/downloads');
+  await page.route('**/api/downloads', (route) =>
+    route.fulfill({
+      json: {
+        connection: {
+          message: 'Transmission временно недоступен.',
+          staleSince: '2026-12-13T19:00:00.000Z',
+          status: 'unavailable',
+          version: null,
+        },
+        torrents: [],
+      },
+    }),
+  );
+  const refresh = page.getByRole('button', {
+    name: 'Обновить список загрузок',
+  });
+  await refresh.click();
+  await expect(
+    page.getByText('Transmission временно недоступен.'),
+  ).toBeVisible();
+  await expect(page.locator('.download-empty')).toHaveCount(1);
+  await expect(page.getByText('Очередь пуста')).toHaveCount(0);
+});
+
+test('settings stay clear on desktop and mobile', async ({ page }) => {
+  await page.setViewportSize({
+    height: 900,
+    width: 1440,
+  });
+  await page.goto('/settings');
+  await expect(
+    page.getByRole('heading', {
+      exact: true,
+      name: 'Настройки',
+    }),
+  ).toBeVisible();
+  await expect(page.getByLabel('Медиатека')).toBeVisible();
+  await expect(page.getByLabel('Загрузки')).toBeVisible();
+  await page.screenshot({
+    fullPage: true,
+    path: 'test-results/settings-desktop.png',
+  });
+
+  await page.setViewportSize({
+    height: 844,
+    width: 390,
+  });
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= window.innerWidth,
+    ),
+  ).toBe(true);
+  await page.screenshot({
+    fullPage: true,
+    path: 'test-results/settings-mobile.png',
+  });
+});
+
 test('manual scan updates the library status', async ({ page }) => {
+  const authResponse = await page.request.get('/api/auth/status');
+  const auth = await authResponse.json();
+  const settingsResponse = await page.request.get('/api/settings');
+  const settings = await settingsResponse.json();
+  const configured = await page.request.put('/api/settings/media-path', {
+    data: {
+      mediaPath: process.env.E2E_MEDIA_PATH ?? `${process.cwd()}/test-results`,
+      revision: settings.revision,
+    },
+    headers: {
+      'x-csrf-token': auth.csrfToken,
+    },
+  });
+  expect(configured.ok()).toBe(true);
   await page.goto('/');
   await page
     .getByRole('button', {
@@ -147,15 +313,22 @@ test('finds a movie and opens its details', async ({ page }) => {
             id: 901,
             modifiedAt: '2026-11-21T10:00:00.000Z',
             movie: {
+              backdropPath: null,
               id: 501,
               imdbId: null,
+              localizedTitle: null,
               metadataCheckedAt: null,
               metadataError: null,
               metadataMatchLocked: false,
               metadataMatchStatus: 'not_requested',
+              originalLanguage: null,
               originalTitle: 'The Matrix',
+              overview: null,
+              posterPath: null,
               releaseYear: 1999,
+              runtimeMinutes: null,
               tmdbId: null,
+              voteAverage: null,
             },
             originalFileName: 'The Matrix (1999).mkv',
             relativePath: 'The Matrix (1999)/The Matrix (1999).mkv',
@@ -188,21 +361,29 @@ test('finds a movie and opens its details', async ({ page }) => {
           {
             originalLanguage: 'en',
             originalTitle: 'The Matrix',
+            posterPath: null,
             releaseYear: 1999,
             title: 'Матрица',
             tmdbId: 603,
           },
         ],
         movie: {
+          backdropPath: null,
           id: 501,
           imdbId: null,
+          localizedTitle: null,
           metadataCheckedAt: '2026-11-21T10:00:00.000Z',
           metadataError: null,
           metadataMatchLocked: false,
           metadataMatchStatus: 'needs_review',
+          originalLanguage: null,
           originalTitle: 'The Matrix',
+          overview: null,
+          posterPath: null,
           releaseYear: 1999,
+          runtimeMinutes: null,
           tmdbId: null,
+          voteAverage: null,
         },
         status: 'needs_review',
       },
@@ -212,15 +393,22 @@ test('finds a movie and opens its details', async ({ page }) => {
   await page.route('**/api/library/movies/501/tmdb/match', async (route) => {
     await route.fulfill({
       json: {
+        backdropPath: null,
         id: 501,
         imdbId: 'tt0133093',
+        localizedTitle: 'Матрица',
         metadataCheckedAt: '2026-11-21T10:00:00.000Z',
         metadataError: null,
         metadataMatchLocked: true,
         metadataMatchStatus: 'matched',
+        originalLanguage: 'en',
         originalTitle: 'The Matrix',
+        overview: null,
+        posterPath: null,
         releaseYear: 1999,
+        runtimeMinutes: 136,
         tmdbId: 603,
+        voteAverage: 8.2,
       },
       status: 200,
     });
@@ -228,7 +416,7 @@ test('finds a movie and opens its details', async ({ page }) => {
   await page.goto('/');
   await page.getByPlaceholder('Название или имя файла').fill('Matrix');
   const movieRow = page.getByRole('button', {
-    name: /The Matrix \(1999\)/,
+    name: /The Matrix 1999/,
   });
   await expect(movieRow).toBeVisible();
   await expect(
@@ -254,7 +442,7 @@ test('finds a movie and opens its details', async ({ page }) => {
   await expect(page.getByText('Матрица')).toBeVisible();
   await page
     .getByRole('button', {
-      name: /The Matrix Матрица 1999/,
+      name: /The Matrix.*Матрица.*1999/,
     })
     .click();
   await expect(page.getByText('TMDB 603')).toBeVisible();
