@@ -453,17 +453,22 @@ func isJSONRPCResponse(body []byte) bool {
 }
 
 func protocolForVersion(semver string, number int) protocolMode {
-	if number >= 18 {
-		return protocolJSONRPC
-	}
 	if semver != "" {
 		major := semver
 		if dot := strings.IndexByte(major, '.'); dot >= 0 {
 			major = major[:dot]
 		}
-		if parsed, err := strconv.Atoi(major); err == nil && parsed >= 6 {
-			return protocolJSONRPC
+		if parsed, err := strconv.Atoi(major); err == nil {
+			// Transmission 4.1.0-beta.2 reports RPC number 18 but
+			// still uses the legacy 5.4.0 protocol.
+			if parsed >= 6 {
+				return protocolJSONRPC
+			}
+			return protocolLegacy
 		}
+	}
+	if number >= 18 {
+		return protocolJSONRPC
 	}
 	return protocolLegacy
 }

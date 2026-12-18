@@ -269,6 +269,9 @@ func (s *rpcTestServer) dispatch(method string, args map[string]any) Object {
 		if s.version == "4.0" {
 			number, semver, version = 17, "5.3.0", "4.0.6 (test)"
 		}
+		if s.version == "4.1-beta.2" {
+			number, semver, version = 18, "5.4.0", "4.1.0-beta.2 (test)"
+		}
 		return Object{"version": version, "rpc-version": number, "rpc-version-semver": semver}
 	case "free-space", "free_space":
 		if s.modern {
@@ -465,7 +468,7 @@ func applyWantedRPC(files []rpcTestFile, raw any, wanted bool) {
 }
 
 func TestRPCProtocolCompatibility(t *testing.T) {
-	for _, version := range []string{"3.0", "4.0", "4.1"} {
+	for _, version := range []string{"3.0", "4.0", "4.1-beta.2", "4.1"} {
 		t.Run(version, func(t *testing.T) {
 			server := newRPCTestServer(t, version)
 			server.rotateAt = 3
