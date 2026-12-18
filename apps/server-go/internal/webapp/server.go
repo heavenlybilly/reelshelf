@@ -21,6 +21,7 @@ import (
 
 	"reelshelf/server/internal/downloads"
 	"reelshelf/server/internal/library"
+	"reelshelf/server/internal/storage"
 )
 
 type object = map[string]any
@@ -37,6 +38,7 @@ type Server struct {
 	db              *sql.DB
 	library         *library.Service
 	transmission    *downloads.Service
+	storage         *storage.Guard
 	tmdb            *metadata
 	authSlots       chan struct{}
 	dummyHash       string
@@ -52,8 +54,31 @@ type Server struct {
 
 func New(config Config, db *sql.DB) (*Server, error) {
 	ctx, cancel := context.WithCancel(context.Background())
+	var storedMediaIdentity, storedDownloadsIdentity sql.NullString
+	if err := db.QueryRow(`SELECT media_mount_identity, downloads_mount_identity
+		FROM app_settings WHERE id = 1`).Scan(&storedMediaIdentity, &storedDownloadsIdentity); err != nil {
+		cancel()
+		return nil, err
+	}
+	guard := storage.NewWithIdentity(config.MediaMount, config.DownloadsMount,
+		storedMediaIdentity.String, storedDownloadsIdentity.String, config.MountInfo)
+	guard.SetIdentitySaver(func(mediaIdentity, downloadsIdentity string) error {
+		nullable := func(value string) any {
+			if value == "" {
+				return nil
+			}
+			return value
+		}
+		_, err := db.Exec(`UPDATE app_settings SET media_mount_identity = ?, downloads_mount_identity = ?
+			WHERE id = 1`, nullable(mediaIdentity), nullable(downloadsIdentity))
+		return err
+	})
+	if err := guard.CaptureIdentities(); err != nil {
+		fmt.Fprintln(os.Stderr, "storage mount identity:", err)
+	}
 	s := &Server{config: config, db: db, ctx: ctx, cancel: cancel, mux: http.NewServeMux(),
-		authSlots: make(chan struct{}, 4), activeDownloads: make(map[string]bool), tmdbQueue: make(chan struct{}, 1)}
+		authSlots: make(chan struct{}, 4), activeDownloads: make(map[string]bool), tmdbQueue: make(chan struct{}, 1),
+		storage: guard}
 	settings, err := s.readSettings()
 	if err != nil {
 		cancel()
@@ -75,6 +100,9 @@ func New(config Config, db *sql.DB) (*Server, error) {
 		default:
 		}
 	})
+	if err == nil {
+		s.library.SetStorage(guard)
+	}
 	if err != nil {
 		cancel()
 		return nil, err
@@ -96,11 +124,15 @@ func New(config Config, db *sql.DB) (*Server, error) {
 		})
 	}
 	if config.Transmission.BaseURL != "" {
-		s.transmission = &downloads.Service{DB: db, Client: downloads.NewClient(config.Transmission), Scan: s.library.WaitForScan}
+		s.transmission = &downloads.Service{DB: db, Client: downloads.NewClient(config.Transmission), Scan: s.library.WaitForScan, Storage: guard}
 		if err := s.transmission.Prepare(); err != nil {
-			cancel()
-			s.background.Wait()
-			return nil, err
+			var unavailable *downloads.Error
+			if !errors.As(err, &unavailable) || unavailable.Code != "DOWNLOADS_UNAVAILABLE" {
+				cancel()
+				s.background.Wait()
+				return nil, err
+			}
+			fmt.Fprintln(os.Stderr, "downloads prepare:", err)
 		}
 		s.background.Go(func() { s.transmission.Watch(ctx) })
 	}

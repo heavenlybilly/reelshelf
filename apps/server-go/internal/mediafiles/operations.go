@@ -3,6 +3,7 @@ package mediafiles
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -12,21 +13,41 @@ import (
 
 const trashDirectory = ".reelshelf-trash"
 
+// ErrTargetExists сообщает о конфликте целевого пути без перезаписи файла.
+var ErrTargetExists = errors.New("target path already exists")
+
+/*
+ * Move атомарно перемещает файл внутри медиатеки и никогда не перезаписывает
+ * существующий целевой путь. Конкретная реализация зависит от платформы:
+ * Linux использует Renameat2 с RENAME_NOREPLACE относительно уже открытого
+ * корня, остальные Unix — атомарное создание жёсткой ссылки.
+ */
 func Move(rootPath, source, target string) error {
-	return withRoot(rootPath, func(root *os.Root) error {
-		from, err := relativePath(root, source)
-		if err != nil {
-			return err
+	return move(rootPath, source, target)
+}
+
+func relativeToRoot(rootName, target string) (string, error) {
+	path, err := filepath.Rel(rootName, target)
+	if err != nil {
+		return "", err
+	}
+	if !filepath.IsLocal(path) || path == "." {
+		return "", errors.New("path is outside the media root")
+	}
+	return path, nil
+}
+
+func linkThenRemove(root *os.Root, from, to string) error {
+	if err := root.Link(from, to); err != nil {
+		return err
+	}
+	if err := root.Remove(from); err != nil {
+		if rollbackErr := root.Remove(to); rollbackErr != nil {
+			return errors.Join(err, fmt.Errorf("rollback target link: %w", rollbackErr))
 		}
-		to, err := relativePath(root, target)
-		if err != nil {
-			return err
-		}
-		if err := root.MkdirAll(filepath.Dir(to), 0777); err != nil {
-			return err
-		}
-		return root.Rename(from, to)
-	})
+		return err
+	}
+	return nil
 }
 
 func Delete(rootPath, target string) error {
@@ -93,12 +114,9 @@ func withRoot(rootPath string, operation func(*os.Root) error) error {
 }
 
 func relativePath(root *os.Root, target string) (string, error) {
-	path, err := filepath.Rel(root.Name(), target)
+	path, err := relativeToRoot(root.Name(), target)
 	if err != nil {
 		return "", err
-	}
-	if !filepath.IsLocal(path) || path == "." {
-		return "", errors.New("path is outside the media root")
 	}
 	if isInTrash(path) {
 		info, err := root.Lstat(trashDirectory)

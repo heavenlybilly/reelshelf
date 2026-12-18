@@ -12,6 +12,7 @@ import (
 type viewJob struct {
 	hash, title, status string
 	year, attempts      int
+	pending             int
 	errorText           sql.NullString
 	nextAttempt         sql.NullInt64
 }
@@ -52,7 +53,7 @@ func (s *Service) view(ctx context.Context) (State, error) {
 		return State{}, err
 	}
 	rows, err := s.DB.Query(`SELECT hash, original_title, release_year, status, attempt_count,
-		error_message, next_attempt_at FROM download_jobs`)
+		error_message, next_attempt_at, add_pending FROM download_jobs`)
 	if err != nil {
 		return State{}, err
 	}
@@ -60,7 +61,7 @@ func (s *Service) view(ctx context.Context) (State, error) {
 	tracked := make(map[string]viewJob)
 	for rows.Next() {
 		var job viewJob
-		if err := rows.Scan(&job.hash, &job.title, &job.year, &job.status, &job.attempts, &job.errorText, &job.nextAttempt); err != nil {
+		if err := rows.Scan(&job.hash, &job.title, &job.year, &job.status, &job.attempts, &job.errorText, &job.nextAttempt, &job.pending); err != nil {
 			return State{}, err
 		}
 		tracked[job.hash] = job
@@ -95,6 +96,9 @@ func (s *Service) view(ctx context.Context) (State, error) {
 		}
 		torrent := parseTorrent(Object{"hash_string": hash, "name": fmt.Sprintf("%s (%d)", job.title, job.year)})
 		message := "Задача не найдена в Transmission."
+		if job.pending != 0 {
+			message = "Добавление торрента не завершено. Повторите добавление или восстановление задачи."
+		}
 		torrent["isStalled"], torrent["state"] = true, "missing"
 		torrent["transmissionError"], torrent["importError"] = message, message
 		torrent["importAttemptCount"], torrent["importStatus"] = job.attempts, "error"

@@ -10,7 +10,9 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +26,21 @@ type Error struct {
 
 func (e *Error) Error() string { return e.Message }
 
+/*
+ * torrentAddError различает этап добавления торрента. staged означает, что
+ * Transmission вернул hash в torrent-added, то есть торрент создан именно этим
+ * вызовом. removed подтверждает успешное компенсирующее удаление. Без такого
+ * подтверждения отсутствие торрента не установлено и его нельзя удалять вслепую.
+ */
+type torrentAddError struct {
+	cause   error
+	staged  bool
+	removed bool
+}
+
+func (e *torrentAddError) Error() string { return e.cause.Error() }
+func (e *torrentAddError) Unwrap() error { return e.cause }
+
 type Options struct {
 	BaseURL   string `json:"baseUrl"`
 	Username  string `json:"username"`
@@ -33,6 +50,14 @@ type Options struct {
 
 type Object = map[string]any
 
+type protocolMode int
+
+const (
+	protocolUnknown protocolMode = iota
+	protocolLegacy
+	protocolJSONRPC
+)
+
 type Client struct {
 	options Options
 	http    *http.Client
@@ -40,6 +65,7 @@ type Client struct {
 	mu        sync.Mutex
 	sessionID string
 	revision  uint64
+	nextID    uint64
 	stateMu   sync.Mutex
 	version   any
 	versionAt time.Time
@@ -47,6 +73,12 @@ type Client struct {
 	cachedAt  time.Time
 	cachedRev uint64
 	cachePath string
+
+	protocolMu       sync.Mutex
+	protocol         protocolMode
+	protocolReady    bool
+	rpcVersion       string
+	rpcVersionNumber int
 }
 
 type State struct {
@@ -83,72 +115,368 @@ func NewClient(options Options) *Client {
 }
 
 func (c *Client) call(ctx context.Context, method string, args Object) (Object, error) {
+	if err := c.ensureProtocol(ctx); err != nil {
+		return nil, err
+	}
+	c.protocolMu.Lock()
+	mode := c.protocol
+	c.protocolMu.Unlock()
+	return c.execute(ctx, mode, method, args)
+}
+
+func (c *Client) execute(ctx context.Context, mode protocolMode, method string, args Object) (Object, error) {
 	c.mu.Lock()
 	switch method {
 	case "free-space", "session-get", "torrent-get":
 	default:
 		c.revision++
 	}
+	var id uint64
+	if mode == protocolJSONRPC {
+		c.nextID++
+		id = c.nextID
+	}
 	session := c.sessionID
 	c.mu.Unlock()
-
-	if args == nil {
-		args = Object{}
-	}
-	body, err := json.Marshal(Object{"method": method, "arguments": args})
+	body, err := encodeRPCRequest(mode, method, args, id)
 	if err != nil {
 		return nil, err
 	}
 	for attempt := 0; attempt < 2; attempt++ {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.options.BaseURL, bytes.NewReader(body))
+		status, headers, response, err := c.exchange(ctx, body, session)
 		if err != nil {
 			return nil, err
 		}
-		req.Header.Set("Accept", "application/json")
-		req.Header.Set("Content-Type", "application/json")
-		if session != "" {
-			req.Header.Set("X-Transmission-Session-Id", session)
-		}
-		if c.options.Username != "" && c.options.Password != "" {
-			req.SetBasicAuth(c.options.Username, c.options.Password)
-		}
-		resp, err := c.http.Do(req)
-		if err != nil {
-			return nil, unavailableTransmission()
-		}
-		if token := resp.Header.Get("X-Transmission-Session-Id"); resp.StatusCode == 409 && attempt == 0 && token != "" {
-			resp.Body.Close()
+		if token := headers.Get("X-Transmission-Session-Id"); status == http.StatusConflict && attempt == 0 && token != "" {
 			c.mu.Lock()
 			c.sessionID = token
 			c.mu.Unlock()
 			session = token
 			continue
 		}
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			resp.Body.Close()
-			switch resp.StatusCode {
+		if status < 200 || status >= 300 {
+			switch status {
 			case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
 				return nil, unavailableTransmission()
 			}
 			return nil, &Error{"TRANSMISSION_REJECTED", "Transmission отклонил запрос. Проверьте подключение и пароль.", 503}
 		}
-		var payload struct {
-			Arguments Object `json:"arguments"`
-			Result    string `json:"result"`
-		}
-		err = json.NewDecoder(resp.Body).Decode(&payload)
-		resp.Body.Close()
-		var transportErr net.Error
-		if errors.As(err, &transportErr) || errors.Is(err, io.EOF) ||
-			errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, context.DeadlineExceeded) {
-			return nil, unavailableTransmission()
-		}
-		if err != nil || payload.Result != "success" || payload.Arguments == nil {
-			return nil, &Error{"TRANSMISSION_RESPONSE_INVALID", "Transmission вернул ошибку выполнения запроса.", 503}
-		}
-		return payload.Arguments, nil
+		return decodeRPCResponse(mode, response)
 	}
 	return nil, &Error{"TRANSMISSION_REJECTED", "Transmission отклонил запрос. Проверьте подключение и пароль.", 503}
+}
+
+func encodeRPCRequest(mode protocolMode, method string, args Object, id uint64) ([]byte, error) {
+	wireArgs := mapRPCArguments(mode, method, args)
+	if mode == protocolJSONRPC {
+		return json.Marshal(Object{
+			"jsonrpc": "2.0",
+			"method":  wireMethod(mode, method),
+			"params":  wireArgs,
+			"id":      id,
+		})
+	}
+	return json.Marshal(Object{
+		"method":    wireMethod(mode, method),
+		"arguments": wireArgs,
+	})
+}
+
+func wireMethod(mode protocolMode, method string) string {
+	if mode == protocolJSONRPC {
+		return strings.ReplaceAll(method, "-", "_")
+	}
+	return method
+}
+
+func mapRPCArguments(mode protocolMode, method string, args Object) Object {
+	result := Object{}
+	for key, value := range args {
+		wireKey := key
+		if mode == protocolLegacy {
+			switch key {
+			case "download_dir":
+				wireKey = "download-dir"
+			case "files_unwanted":
+				wireKey = "files-unwanted"
+			case "files_wanted":
+				wireKey = "files-wanted"
+			case "delete_local_data":
+				wireKey = "delete-local-data"
+			}
+		}
+		if key == "fields" && (method == "torrent-get" || method == "session-get") {
+			result[wireKey] = mapRPCFields(mode, value)
+			continue
+		}
+		result[wireKey] = value
+	}
+	return result
+}
+
+var legacyFieldNames = map[string]string{
+	"activity_date":       "activityDate",
+	"added_date":          "addedDate",
+	"download_dir":        "downloadDir",
+	"downloaded_ever":     "downloadedEver",
+	"error_string":        "errorString",
+	"eta":                 "eta",
+	"file_stats":          "fileStats",
+	"files":               "files",
+	"hash_string":         "hashString",
+	"is_stalled":          "isStalled",
+	"labels":              "labels",
+	"left_until_done":     "leftUntilDone",
+	"name":                "name",
+	"peers_connected":     "peersConnected",
+	"peers_sending_to_us": "peersSendingToUs",
+	"percent_done":        "percentDone",
+	"queue_position":      "queuePosition",
+	"rate_download":       "rateDownload",
+	"rate_upload":         "rateUpload",
+	"status":              "status",
+	"total_size":          "totalSize",
+	"tracker_stats":       "trackerStats",
+	"upload_ratio":        "uploadRatio",
+}
+
+func mapRPCFields(mode protocolMode, value any) any {
+	if mode != protocolLegacy {
+		return value
+	}
+	rename := func(field string) string {
+		if legacy, ok := legacyFieldNames[field]; ok {
+			return legacy
+		}
+		return field
+	}
+	switch fields := value.(type) {
+	case []string:
+		result := make([]string, len(fields))
+		for i, field := range fields {
+			result[i] = rename(field)
+		}
+		return result
+	case []any:
+		result := make([]any, len(fields))
+		for i, field := range fields {
+			if text, ok := field.(string); ok {
+				result[i] = rename(text)
+			} else {
+				result[i] = field
+			}
+		}
+		return result
+	default:
+		return value
+	}
+}
+
+func decodeRPCResponse(mode protocolMode, body []byte) (Object, error) {
+	if mode == protocolJSONRPC {
+		var payload struct {
+			JSONRPC string          `json:"jsonrpc"`
+			Result  json.RawMessage `json:"result"`
+			Error   *struct {
+				Code    int             `json:"code"`
+				Message string          `json:"message"`
+				Data    json.RawMessage `json:"data"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(body, &payload); err != nil || payload.JSONRPC != "2.0" {
+			return nil, invalidTransmissionResponse()
+		}
+		if payload.Error != nil {
+			return nil, invalidTransmissionResponse()
+		}
+		if len(payload.Result) == 0 || string(payload.Result) == "null" {
+			return Object{}, nil
+		}
+		var arguments Object
+		if err := json.Unmarshal(payload.Result, &arguments); err != nil || arguments == nil {
+			return nil, invalidTransmissionResponse()
+		}
+		return arguments, nil
+	}
+	var payload struct {
+		Arguments json.RawMessage `json:"arguments"`
+		Result    string          `json:"result"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil || payload.Result != "success" {
+		return nil, invalidTransmissionResponse()
+	}
+	if len(payload.Arguments) == 0 || string(payload.Arguments) == "null" {
+		return Object{}, nil
+	}
+	var arguments Object
+	if err := json.Unmarshal(payload.Arguments, &arguments); err != nil || arguments == nil {
+		return nil, invalidTransmissionResponse()
+	}
+	return arguments, nil
+}
+
+func invalidTransmissionResponse() error {
+	return &Error{"TRANSMISSION_RESPONSE_INVALID", "Transmission вернул ошибку выполнения запроса.", 503}
+}
+
+func (c *Client) exchange(ctx context.Context, body []byte, session string) (int, http.Header, []byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.options.BaseURL, bytes.NewReader(body))
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Content-Type", "application/json")
+	if session != "" {
+		req.Header.Set("X-Transmission-Session-Id", session)
+	}
+	if c.options.Username != "" && c.options.Password != "" {
+		req.SetBasicAuth(c.options.Username, c.options.Password)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return 0, nil, nil, unavailableTransmission()
+	}
+	defer resp.Body.Close()
+	data, readErr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if readErr != nil {
+		var transportErr net.Error
+		if errors.As(readErr, &transportErr) || errors.Is(readErr, io.EOF) ||
+			errors.Is(readErr, io.ErrUnexpectedEOF) || errors.Is(readErr, context.DeadlineExceeded) {
+			return 0, nil, nil, unavailableTransmission()
+		}
+		return 0, nil, nil, invalidTransmissionResponse()
+	}
+	return resp.StatusCode, resp.Header, data, nil
+}
+
+func (c *Client) ensureProtocol(ctx context.Context) error {
+	c.protocolMu.Lock()
+	defer c.protocolMu.Unlock()
+	if c.protocolReady {
+		return nil
+	}
+	c.mu.Lock()
+	session := c.sessionID
+	c.mu.Unlock()
+	body, err := encodeRPCRequest(protocolLegacy, "session-get", Object{}, 0)
+	if err != nil {
+		return err
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		status, headers, response, err := c.exchange(ctx, body, session)
+		if err != nil {
+			return err
+		}
+		if token := headers.Get("X-Transmission-Session-Id"); status == http.StatusConflict && attempt == 0 && token != "" {
+			c.mu.Lock()
+			c.sessionID = token
+			c.mu.Unlock()
+			session = token
+			if version := strings.TrimSpace(headers.Get("X-Transmission-Rpc-Version")); version != "" {
+				c.setProtocolLocked(protocolForVersion(version, 0), version, 0)
+				return nil
+			}
+			continue
+		}
+		if status == http.StatusBadRequest || status == http.StatusUnsupportedMediaType || status == http.StatusUnprocessableEntity {
+			return c.probeModernLocked(ctx, session)
+		}
+		if status < 200 || status >= 300 {
+			switch status {
+			case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+				return unavailableTransmission()
+			}
+			return &Error{"TRANSMISSION_REJECTED", "Transmission отклонил запрос. Проверьте подключение и пароль.", 503}
+		}
+		if isJSONRPCResponse(response) {
+			return c.probeModernLocked(ctx, session)
+		}
+		result, err := decodeRPCResponse(protocolLegacy, response)
+		if err != nil {
+			return err
+		}
+		version := text(result, "rpc-version-semver", "rpc_version_semver")
+		number := int(count(result, "rpc-version", "rpc_version"))
+		c.setProtocolLocked(protocolForVersion(version, number), version, number)
+		return nil
+	}
+	return &Error{"TRANSMISSION_REJECTED", "Transmission отклонил запрос. Проверьте подключение и пароль.", 503}
+}
+
+func (c *Client) probeModernLocked(ctx context.Context, session string) error {
+	c.mu.Lock()
+	c.nextID++
+	id := c.nextID
+	c.mu.Unlock()
+	body, err := encodeRPCRequest(protocolJSONRPC, "session-get", Object{}, id)
+	if err != nil {
+		return err
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		status, headers, response, err := c.exchange(ctx, body, session)
+		if err != nil {
+			return err
+		}
+		if token := headers.Get("X-Transmission-Session-Id"); status == http.StatusConflict && attempt == 0 && token != "" {
+			c.mu.Lock()
+			c.sessionID = token
+			c.mu.Unlock()
+			session = token
+			continue
+		}
+		if status < 200 || status >= 300 {
+			switch status {
+			case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+				return unavailableTransmission()
+			}
+			return &Error{"TRANSMISSION_REJECTED", "Transmission отклонил запрос. Проверьте подключение и пароль.", 503}
+		}
+		result, err := decodeRPCResponse(protocolJSONRPC, response)
+		if err != nil {
+			return err
+		}
+		version := text(result, "rpc_version_semver", "rpc-version-semver")
+		number := int(count(result, "rpc_version", "rpc-version"))
+		c.setProtocolLocked(protocolJSONRPC, version, number)
+		return nil
+	}
+	return &Error{"TRANSMISSION_REJECTED", "Transmission отклонил запрос. Проверьте подключение и пароль.", 503}
+}
+
+func isJSONRPCResponse(body []byte) bool {
+	var value map[string]json.RawMessage
+	if err := json.Unmarshal(body, &value); err != nil {
+		return false
+	}
+	raw, ok := value["jsonrpc"]
+	return ok && strings.TrimSpace(string(raw)) == `"2.0"`
+}
+
+func protocolForVersion(semver string, number int) protocolMode {
+	if number >= 18 {
+		return protocolJSONRPC
+	}
+	if semver != "" {
+		major := semver
+		if dot := strings.IndexByte(major, '.'); dot >= 0 {
+			major = major[:dot]
+		}
+		if parsed, err := strconv.Atoi(major); err == nil && parsed >= 6 {
+			return protocolJSONRPC
+		}
+	}
+	return protocolLegacy
+}
+
+func (c *Client) setProtocolLocked(mode protocolMode, version string, number int) {
+	c.protocol = mode
+	c.protocolReady = true
+	if version != "" {
+		c.rpcVersion = version
+	}
+	if number > 0 {
+		c.rpcVersionNumber = number
+	}
 }
 
 func unavailableTransmission() error {
@@ -162,8 +490,7 @@ func transmissionUnavailable(err error) bool {
 
 var torrentFields = []string{
 	"activity_date", "added_date", "download_dir", "downloaded_ever", "eta", "hash_string", "labels",
-	"is_stalled", "left_until_done", "name", "peers_connected", "peers_sending_to_us", "percent_complete",
-	"percent_done", "rate_download", "rate_upload", "queue_position", "status", "total_size", "tracker_stats",
+	"is_stalled", "left_until_done", "name", "peers_connected", "peers_sending_to_us", "percent_done", "rate_download", "rate_upload", "queue_position", "status", "total_size", "tracker_stats",
 	"error_string", "upload_ratio",
 }
 
@@ -244,18 +571,14 @@ func parseTorrent(row Object) Object {
 		"isStalled": stalled, "leftUntilDoneBytes": count(row, "left_until_done", "leftUntilDone"), "nextImportAttemptAt": nil,
 		"name": text(row, "name"), "peersConnected": count(row, "peers_connected", "peersConnected"),
 		"peersSendingToUs": count(row, "peers_sending_to_us", "peersSendingToUs"),
-		"progress":         min(1, max(0, number(row, "percent_done", "percentDone", "percent_complete", "percentComplete"))),
+		"progress":         min(1, max(0, number(row, "percent_done", "percentDone", "percentComplete"))),
 		"ratio":            max(0, number(row, "upload_ratio", "uploadRatio")), "queuePosition": count(row, "queue_position", "queuePosition"),
 		"savePath": text(row, "download_dir", "downloadDir"), "seedsAvailable": seeds, "sizeBytes": count(row, "total_size", "totalSize"),
 		"state": state, "transmissionError": text(row, "error_string", "errorString"), "uploadSpeedBytes": count(row, "rate_upload", "rateUpload"),
 	}
 }
 
-func (c *Client) ReadFiles(ctx context.Context, hash string) ([]File, error) {
-	row, err := c.torrent(ctx, hash, "files", "file_stats")
-	if err != nil {
-		return nil, err
-	}
+func parseTorrentFiles(row Object) []File {
 	stats := array(row, "file_stats", "fileStats")
 	files := []File{}
 	for index, raw := range array(row, "files") {
@@ -275,7 +598,54 @@ func (c *Client) ReadFiles(ctx context.Context, hash string) ([]File, error) {
 		}
 		files = append(files, file)
 	}
-	return files, nil
+	return files
+}
+
+func (c *Client) ReadFiles(ctx context.Context, hash string) ([]File, error) {
+	row, err := c.torrent(ctx, hash, "files", "file_stats")
+	if err != nil {
+		return nil, err
+	}
+	if row == nil {
+		return []File{}, nil
+	}
+	return parseTorrentFiles(row), nil
+}
+
+func (c *Client) inspectTorrent(ctx context.Context, hash string) (Object, error) {
+	fields := append(slices.Clone(torrentFields), "files", "file_stats")
+	return c.torrent(ctx, hash, fields...)
+}
+
+func stringValues(row Object, keys ...string) []string {
+	var values []string
+	for _, raw := range array(row, keys...) {
+		if value, ok := raw.(string); ok {
+			values = append(values, value)
+		}
+	}
+	return values
+}
+
+func fileWanted(stat Object) (bool, bool) {
+	value, ok := stat["wanted"]
+	if !ok {
+		return false, false
+	}
+	switch typed := value.(type) {
+	case bool:
+		return typed, true
+	case float64:
+		return typed != 0, true
+	case int64:
+		return typed != 0, true
+	default:
+		return false, false
+	}
+}
+
+func torrentStarted(row Object) bool {
+	return number(row, "status") != 0
 }
 
 func (c *Client) torrent(ctx context.Context, hash string, fields ...string) (Object, error) {
@@ -299,15 +669,15 @@ func selectedFile(files []File, index int) (File, bool) {
 	return File{}, false
 }
 
-func (c *Client) Add(ctx context.Context, root string, input AddInput) (Object, error) {
+func (c *Client) addPaused(ctx context.Context, root string, input AddInput) (Object, error) {
 	if root == "" {
 		return nil, &Error{"DOWNLOADS_NOT_CONFIGURED", "Каталог загрузок не настроен. Укажите абсолютный путь в настройках.", 409}
 	}
 	name := fmt.Sprintf("%s (%d)", input.OriginalTitle, input.ReleaseYear)
 	result, err := c.call(ctx, "torrent-add", Object{"download_dir": strings.TrimRight(root, "/") + "/" + name,
-		"labels": []string{"reelshelf"}, "metainfo": input.Metainfo, "paused": true})
+		"metainfo": input.Metainfo, "paused": true})
 	if err != nil {
-		return nil, err
+		return nil, &torrentAddError{cause: err}
 	}
 	added := object(result["torrent_added"])
 	if added == nil {
@@ -320,41 +690,81 @@ func (c *Client) Add(ctx context.Context, root string, input AddInput) (Object, 
 		return nil, &Error{"TORRENT_ADD_FAILED", "Transmission не подтвердил добавление торрента.", 503}
 	}
 	hash := text(added, "hash_string", "hashString")
-	if err := c.configureTorrent(ctx, hash, name, input.SelectedIndex); err != nil {
-		if rollback := c.Action(ctx, "remove", hash, false); rollback != nil {
-			return nil, rollback
-		}
-		return nil, err
+	if hash == "" {
+		return nil, &Error{"TORRENT_ADD_FAILED", "Transmission не подтвердил добавление торрента.", 503}
 	}
 	return Object{"hash": hash, "name": name}, nil
 }
 
+func (c *Client) Add(ctx context.Context, root string, input AddInput) (Object, error) {
+	result, err := c.addPaused(ctx, root, input)
+	if err != nil {
+		return nil, err
+	}
+	hash, name := text(result, "hash"), text(result, "name")
+	if err := c.configureTorrent(ctx, hash, name, input.SelectedIndex); err != nil {
+		rollbackErr := c.Action(ctx, "remove", hash, false)
+		if rollbackErr != nil {
+			cause := errors.Join(err, fmt.Errorf("compensating torrent removal: %w", rollbackErr))
+			return nil, &torrentAddError{cause: cause, staged: true}
+		}
+		return nil, &torrentAddError{cause: err, staged: true, removed: true}
+	}
+	return result, nil
+}
+
 func (c *Client) configureTorrent(ctx context.Context, hash, name string, index int) error {
-	files, err := c.ReadFiles(ctx, hash)
+	row, err := c.inspectTorrent(ctx, hash)
 	if err != nil {
 		return err
 	}
+	if row == nil {
+		return &Error{"TORRENT_NOT_FOUND", "Задача не найдена в Transmission.", 404}
+	}
+	files := parseTorrentFiles(row)
 	file, found := selectedFile(files, index)
 	extension := fileExtension(file.Name)
 	video := []string{".avi", ".m4v", ".mkv", ".mov", ".mp4", ".mpeg", ".mpg", ".webm", ".wmv"}
 	if !found || !slices.Contains(video, extension) {
 		return &Error{"TORRENT_FILE_SELECTION_INVALID", "Выбранный видеофайл не найден в торренте.", 400}
 	}
-	var unwanted []int
-	for _, other := range files {
-		if other.Index != index {
-			unwanted = append(unwanted, other.Index)
+	labels := stringValues(row, "labels")
+	labelsConfigured := slices.Contains(labels, "reelshelf")
+	stats := array(row, "file_stats", "fileStats")
+	wantedConfigured := len(stats) == len(files)
+	if wantedConfigured {
+		for i := range files {
+			wanted, ok := fileWanted(object(stats[i]))
+			if !ok || wanted != (i == index) {
+				wantedConfigured = false
+				break
+			}
 		}
 	}
-	if len(unwanted) != 0 {
-		if _, err := c.call(ctx, "torrent-set", Object{"files_unwanted": unwanted, "ids": []string{hash}}); err != nil {
+	// Повторное добавление продолжает частично выполненную настройку:
+	// изменяющий RPC отправляется только если фактическое состояние отличается.
+	if !labelsConfigured || !wantedConfigured {
+		setArgs := Object{"files_wanted": []int{index}, "labels": []string{"reelshelf"}, "ids": []string{hash}}
+		var unwanted []int
+		for _, other := range files {
+			if other.Index != index {
+				unwanted = append(unwanted, other.Index)
+			}
+		}
+		if len(unwanted) != 0 {
+			setArgs["files_unwanted"] = unwanted
+		}
+		if _, err := c.call(ctx, "torrent-set", setArgs); err != nil {
 			return err
 		}
 	}
-	if err := c.rename(ctx, hash, file.Name, name+extension); err != nil {
-		return err
+	canonical := name + extension
+	if filepath.Base(file.Name) != canonical {
+		if err := c.rename(ctx, hash, file.Name, canonical); err != nil {
+			return err
+		}
 	}
-	return c.Action(ctx, "start", hash, false)
+	return nil
 }
 
 func (c *Client) rename(ctx context.Context, hash, path, name string) error {

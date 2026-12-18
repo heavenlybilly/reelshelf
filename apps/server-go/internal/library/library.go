@@ -74,5 +74,7 @@ func (s *service) WaitForScan() error {
 		return err
 	}
 	<-scan.done
-	return nil
+	// perform записывает итог до закрытия done, поэтому после получения
+	// сигнала результат сканирования полностью определён.
+	return scan.err
 }

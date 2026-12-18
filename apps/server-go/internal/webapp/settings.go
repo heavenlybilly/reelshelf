@@ -7,14 +7,24 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+
+	"reelshelf/server/internal/storage"
 )
 
+type StorageStatus struct {
+	Status  string `json:"status"`
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
 type Settings struct {
-	MediaPath           *string `json:"mediaPath"`
-	DownloadsPath       *string `json:"downloadsPath"`
-	SchemaVersion       int     `json:"schemaVersion"`
-	Revision            int     `json:"revision"`
-	ScanIntervalSeconds int     `json:"scanIntervalSeconds"`
+	MediaPath           *string        `json:"mediaPath"`
+	DownloadsPath       *string        `json:"downloadsPath"`
+	SchemaVersion       int            `json:"schemaVersion"`
+	Revision            int            `json:"revision"`
+	ScanIntervalSeconds int            `json:"scanIntervalSeconds"`
+	MediaStorage        *StorageStatus `json:"mediaStorage,omitempty"`
+	DownloadsStorage    *StorageStatus `json:"downloadsStorage,omitempty"`
 }
 
 func (s *Server) readSettings() (Settings, error) {
@@ -31,7 +41,35 @@ func (s *Server) readSettings() (Settings, error) {
 	if settings.Revision < 1 || settings.ScanIntervalSeconds < 0 || settings.ScanIntervalSeconds > 86400 {
 		return Settings{}, &HTTPError{"SETTINGS_INVALID", "Сохранённые настройки повреждены.", 500}
 	}
+	settings.MediaStorage = s.storageState(settings.MediaPath, true)
+	settings.DownloadsStorage = s.storageState(settings.DownloadsPath, false)
 	return settings, nil
+}
+
+func (s *Server) storageState(path *string, media bool) *StorageStatus {
+	prefix := "DOWNLOADS"
+	if media {
+		prefix = "MEDIA"
+	}
+	if path == nil || *path == "" {
+		return &StorageStatus{Status: "not_configured", Code: prefix + "_NOT_CONFIGURED", Message: "Каталог не настроен."}
+	}
+	var err error
+	if media {
+		err = s.storage.CheckMedia(*path)
+	} else {
+		err = s.storage.CheckDownloads(*path)
+	}
+	if err != nil {
+		if errors.Is(err, storage.ErrPathOutsideMount) {
+			return &StorageStatus{Status: "error", Code: prefix + "_PATH_OUTSIDE_MOUNT", Message: "Каталог находится вне обязательной точки монтирования."}
+		}
+		if errors.Is(err, storage.ErrMountIdentityMismatch) {
+			return &StorageStatus{Status: "error", Code: prefix + "_STORAGE_MISMATCH", Message: "Подключено другое хранилище вместо ожидаемого тома."}
+		}
+		return &StorageStatus{Status: "error", Code: prefix + "_STORAGE_UNAVAILABLE", Message: "Обязательное хранилище недоступно. Проверьте точку монтирования."}
+	}
+	return &StorageStatus{Status: "ok", Code: prefix + "_AVAILABLE", Message: "Хранилище доступно."}
 }
 
 func (s *Server) changePath(media bool) endpoint {
@@ -54,7 +92,7 @@ func (s *Server) changePath(media bool) endpoint {
 		if _, err := s.readSettings(); err != nil {
 			return nil, err
 		}
-		resolved, err := resolveDirectory(target, media)
+		resolved, err := s.resolveDirectory(target, media)
 		if err != nil {
 			return nil, err
 		}
@@ -73,7 +111,26 @@ func (s *Server) changePath(media bool) endpoint {
 	}
 }
 
-func directoryError(path string, media bool) *HTTPError {
+func (s *Server) directoryError(path string, media bool) *HTTPError {
+	var storageErr error
+	if media {
+		storageErr = s.storage.CheckMedia(path)
+	} else {
+		storageErr = s.storage.CheckDownloads(path)
+	}
+	if storageErr != nil {
+		prefix := "DOWNLOADS"
+		if media {
+			prefix = "MEDIA"
+		}
+		if errors.Is(storageErr, storage.ErrPathOutsideMount) {
+			return &HTTPError{prefix + "_PATH_OUTSIDE_MOUNT", "Выбранный путь находится вне обязательной точки монтирования.", 409}
+		}
+		if errors.Is(storageErr, storage.ErrMountIdentityMismatch) {
+			return &HTTPError{prefix + "_STORAGE_MISMATCH", "Подключено другое хранилище вместо ожидаемого тома.", 503}
+		}
+		return &HTTPError{prefix + "_STORAGE_UNAVAILABLE", "Обязательное хранилище недоступно. Проверьте точку монтирования.", 503}
+	}
 	info, err := os.Stat(path)
 	if err == nil && !info.IsDir() {
 		code := "DOWNLOADS_NOT_DIRECTORY"
@@ -101,7 +158,7 @@ func directoryError(path string, media bool) *HTTPError {
 	}
 }
 
-func resolveDirectory(path string, media bool) (string, error) {
+func (s *Server) resolveDirectory(path string, media bool) (string, error) {
 	path = strings.TrimSpace(path)
 	if !filepath.IsAbs(path) {
 		if media {
@@ -118,7 +175,7 @@ func resolveDirectory(path string, media bool) (string, error) {
 		}
 		return "", &HTTPError{"DOWNLOADS_PATH_UNSAFE", "Корень файловой системы нельзя использовать как каталог загрузок.", 400}
 	}
-	if err := directoryError(path, media); err != nil {
+	if err := s.directoryError(path, media); err != nil {
 		return "", err
 	}
 	return path, nil
@@ -132,16 +189,26 @@ func (s *Server) readiness(w http.ResponseWriter, _ *http.Request) {
 	}
 	media := &HTTPError{"MEDIA_NOT_CONFIGURED", "Каталог медиатеки не настроен. Укажите путь в настройках.", 400}
 	if settings.MediaPath != nil {
-		media = directoryError(*settings.MediaPath, true)
+		media = s.directoryError(*settings.MediaPath, true)
 	}
 	check := object{"status": "ok", "code": "MEDIA_AVAILABLE", "message": "Каталог медиатеки доступен."}
 	if media != nil {
 		check = object{"status": "error", "code": media.Code, "message": media.Message}
 	}
+	downloadsCheck := object{"status": "not_configured", "code": "DOWNLOADS_NOT_CONFIGURED", "message": "Каталог загрузок не настроен."}
+	var downloadsErr *HTTPError
+	if settings.DownloadsPath != nil {
+		downloadsErr = s.directoryError(*settings.DownloadsPath, false)
+		if downloadsErr != nil {
+			downloadsCheck = object{"status": "error", "code": downloadsErr.Code, "message": downloadsErr.Message}
+		} else {
+			downloadsCheck = object{"status": "ok", "code": "DOWNLOADS_AVAILABLE", "message": "Каталог загрузок доступен."}
+		}
+	}
 	stopping := s.ctx.Err() != nil
 	status, code := "not_ready", 503
-	if database == "ok" && media == nil && !stopping {
+	if database == "ok" && media == nil && downloadsErr == nil && !stopping {
 		status, code = "ready", 200
 	}
-	writeJSON(w, code, object{"status": status, "database": database, "media": check, "shuttingDown": stopping})
+	writeJSON(w, code, object{"status": status, "database": database, "media": check, "downloads": downloadsCheck, "shuttingDown": stopping})
 }

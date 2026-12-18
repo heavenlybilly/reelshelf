@@ -28,6 +28,8 @@ func TestMoveConfirmsFileAfterLostReplyAndPollingFailure(t *testing.T) {
 			t.Fatal(err)
 		}
 		switch rpc.Method {
+		case "session-get":
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"result":"success","arguments":{"version":"3.00"}}`))}, nil
 		case "torrent-set-location":
 			moves++
 			// The daemon accepted the move, but its RPC response timed out.
@@ -67,7 +69,7 @@ func TestMoveReturnsDefinitiveTransmissionRejection(t *testing.T) {
 	c.http.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		calls++
 		if calls == 1 {
-			return rpcLocation("/downloads"), nil
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"result":"success","arguments":{"version":"3.00"}}`))}, nil
 		}
 		return &http.Response{StatusCode: 401, Body: io.NopCloser(strings.NewReader(""))}, nil
 	})

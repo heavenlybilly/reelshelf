@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"reelshelf/server/internal/downloads"
+	"reelshelf/server/internal/storage"
 )
 
 type Config struct {
@@ -20,6 +21,8 @@ type Config struct {
 	SessionTTL                                  int
 	Shutdown                                    time.Duration
 	Transmission                                downloads.Options
+	MediaMount, DownloadsMount                  string
+	MountInfo                                   storage.MountInfoProvider
 	TMDBToken, TMDBLanguage                     string
 	TMDBTimeout                                 time.Duration
 	LogLevel                                    string
@@ -77,6 +80,18 @@ func ReadConfig(root string) (Config, error) {
 			return Config{}, fmt.Errorf("некорректное значение TRANSMISSION_URL")
 		}
 	}
+	mediaMount := value("MEDIA_MOUNT", "")
+	downloadsMount := value("DOWNLOADS_MOUNT", "")
+	for _, mount := range []struct {
+		name, value string
+	}{{"MEDIA_MOUNT", mediaMount}, {"DOWNLOADS_MOUNT", downloadsMount}} {
+		if mount.value == "" || strings.EqualFold(mount.value, "none") {
+			continue
+		}
+		if !filepath.IsAbs(mount.value) {
+			return Config{}, fmt.Errorf("некорректное значение %s", mount.name)
+		}
+	}
 	language := value("TMDB_LANGUAGE", "ru-RU")
 	if !regexp.MustCompile(`^[a-z]{2}-[A-Z]{2}$`).MatchString(language) {
 		return Config{}, fmt.Errorf("некорректное значение TMDB_LANGUAGE")
@@ -89,6 +104,7 @@ func ReadConfig(root string) (Config, error) {
 		Shutdown: time.Duration(values["SHUTDOWN_TIMEOUT_MS"]) * time.Millisecond,
 		Transmission: downloads.Options{BaseURL: address, Username: value("TRANSMISSION_USERNAME", ""),
 			Password: value("TRANSMISSION_PASSWORD", ""), TimeoutMs: values["TRANSMISSION_TIMEOUT_MS"]},
+		MediaMount: mediaMount, DownloadsMount: downloadsMount,
 		TMDBToken: value("TMDB_API_TOKEN", ""), TMDBLanguage: language,
 		TMDBTimeout: time.Duration(values["TMDB_TIMEOUT_MS"]) * time.Millisecond,
 	}, nil

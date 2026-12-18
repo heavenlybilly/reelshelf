@@ -9,16 +9,36 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"reelshelf/server/internal/storage"
 )
 
 type Service struct {
-	DB     *sql.DB
-	Client *Client
-	Scan   func() error
+	DB      *sql.DB
+	Client  *Client
+	Scan    func() error
+	Storage *storage.Guard
 
 	viewMu     sync.Mutex
 	lastView   *State
 	staleSince any
+	opMu       sync.Mutex
+	jobLocks   map[string]*sync.Mutex
+}
+
+func (s *Service) lockJob(hash string) func() {
+	s.opMu.Lock()
+	if s.jobLocks == nil {
+		s.jobLocks = make(map[string]*sync.Mutex)
+	}
+	lock := s.jobLocks[hash]
+	if lock == nil {
+		lock = &sync.Mutex{}
+		s.jobLocks[hash] = lock
+	}
+	s.opMu.Unlock()
+	lock.Lock()
+	return lock.Unlock
 }
 
 type directories struct {
@@ -30,6 +50,62 @@ func (s *Service) paths() (directories, error) {
 	var downloads, media sql.NullString
 	err := s.DB.QueryRow("SELECT downloads_path, media_path FROM app_settings WHERE id = 1").Scan(&downloads, &media)
 	return directories{downloads.String, media.String}, err
+}
+
+func (s *Service) guardError(media bool, err error) error {
+	prefix := "DOWNLOADS"
+	pathLabel := "Каталог загрузок"
+	if media {
+		prefix = "MEDIA"
+		pathLabel = "Каталог медиатеки"
+	}
+	if errors.Is(err, storage.ErrPathOutsideMount) {
+		return &Error{prefix + "_PATH_OUTSIDE_MOUNT", pathLabel + " находится вне обязательной точки монтирования.", 409}
+	}
+	if errors.Is(err, storage.ErrMountIdentityMismatch) {
+		return fmt.Errorf("%w: %w", &Error{prefix + "_STORAGE_MISMATCH", "Подключено другое хранилище вместо ожидаемого тома " + map[bool]string{true: "медиатеки", false: "загрузок"}[media] + ".", 503}, err)
+	}
+	return fmt.Errorf("%w: %w", &Error{prefix + "_STORAGE_UNAVAILABLE", "Обязательное хранилище " + map[bool]string{true: "медиатеки", false: "загрузок"}[media] + " недоступно. Проверьте точку монтирования.", 503}, err)
+}
+
+func (s *Service) checkDownloadsStorage(path string) error {
+	if s.Storage == nil {
+		return nil
+	}
+	if err := s.Storage.CheckDownloads(path); err != nil {
+		return s.guardError(false, err)
+	}
+	return nil
+}
+
+func (s *Service) checkMediaStorage(path string) error {
+	if s.Storage == nil {
+		return nil
+	}
+	if err := s.Storage.CheckMedia(path); err != nil {
+		return s.guardError(true, err)
+	}
+	return nil
+}
+
+func (s *Service) checkDownloadsTree(path string) error {
+	if s.Storage == nil {
+		return nil
+	}
+	if err := s.Storage.CheckDownloadsTree(path); err != nil {
+		return s.guardError(false, err)
+	}
+	return nil
+}
+
+func (s *Service) checkMediaTree(path string) error {
+	if s.Storage == nil {
+		return nil
+	}
+	if err := s.Storage.CheckMediaTree(path); err != nil {
+		return s.guardError(true, err)
+	}
+	return nil
 }
 
 type job struct {
@@ -65,6 +141,12 @@ func (s *Service) Import(ctx context.Context, hash string, seed bool) error {
 	}
 	if paths.media == "" || paths.downloads == "" {
 		return &Error{"DOWNLOAD_PATHS_NOT_CONFIGURED", "Каталоги загрузок и медиатеки должны быть настроены.", 409}
+	}
+	if err := s.checkDownloadsStorage(paths.downloads); err != nil {
+		return err
+	}
+	if err := s.checkMediaStorage(paths.media); err != nil {
+		return err
 	}
 	state, err := s.Client.ReadState(ctx, paths.downloads, true)
 	if err != nil {
@@ -204,6 +286,21 @@ func (s *Service) beginImport(job job, name string, seed bool) (int64, error) {
 }
 
 func (s *Service) runImport(ctx context.Context, job job, paths directories, name, relative string, moved, seed bool) error {
+	if err := s.checkDownloadsStorage(paths.downloads); err != nil {
+		return err
+	}
+	if err := s.checkMediaStorage(paths.media); err != nil {
+		return err
+	}
+	if err := s.checkDownloadsTree(filepath.Join(paths.downloads, name)); err != nil {
+		return err
+	}
+	if err := s.checkMediaTree(filepath.Join(paths.media, name)); err != nil {
+		return err
+	}
+	if err := s.checkMediaTree(filepath.Join(paths.media, stagingDirectory, job.hash)); err != nil {
+		return err
+	}
 	if err := s.Client.Action(ctx, "stop", job.hash, false); err != nil {
 		return err
 	}
@@ -215,21 +312,51 @@ func (s *Service) runImport(ctx context.Context, job job, paths directories, nam
 	if err := s.Scan(); err != nil {
 		return err
 	}
+	// Длительный перенос и сканирование могли пережить отключение тома:
+	// повторно проверяем хранилища до подтверждения и необратимой очистки.
+	if err := s.checkDownloadsStorage(paths.downloads); err != nil {
+		return err
+	}
+	if err := s.checkMediaStorage(paths.media); err != nil {
+		return err
+	}
+	if err := s.checkDownloadsTree(filepath.Join(paths.downloads, name)); err != nil {
+		return err
+	}
+	if err := s.checkMediaTree(filepath.Join(paths.media, name)); err != nil {
+		return err
+	}
+	/*
+	 * Сканирование могло завершиться частично или файл мог не попасть в
+	 * индекс. До необратимой очистки каталога загрузки подтверждаем и
+	 * физический файл по ожидаемому пути, и запись media_files в SQLite.
+	 * При ошибке задача остаётся в состоянии ошибки и допускает повтор.
+	 */
+	fileID, err := s.confirmImportedFile(paths.media, relative, job)
+	if err != nil {
+		return err
+	}
+	if err := s.checkDownloadsStorage(paths.downloads); err != nil {
+		return err
+	}
+	if err := s.checkMediaStorage(paths.media); err != nil {
+		return err
+	}
+	if err := s.checkDownloadsTree(filepath.Join(paths.downloads, name)); err != nil {
+		return err
+	}
 	if err := removeOwnedDirectory(paths.downloads, name, job.hash); err != nil {
 		return err
 	}
 	status := "completed"
 	if seed {
+		if err := s.checkMediaStorage(paths.media); err != nil {
+			return err
+		}
 		if err := s.Client.Action(ctx, "start", job.hash, false); err != nil {
 			return err
 		}
 		status = "seeding_library"
-	}
-	var fileID int64
-	err := s.DB.QueryRow(`SELECT id FROM media_files WHERE relative_path = ? AND trashed_at IS NULL`,
-		filepath.ToSlash(relative)).Scan(&fileID)
-	if err != nil {
-		return err
 	}
 	now := time.Now().UnixMilli()
 	if _, err := s.DB.Exec(`UPDATE download_jobs SET completed_at = ?, error_message = NULL,
@@ -237,12 +364,56 @@ func (s *Service) runImport(ctx context.Context, job job, paths directories, nam
 		return err
 	}
 	if !seed {
+		if err := s.checkMediaStorage(paths.media); err != nil {
+			return err
+		}
+		if err := s.checkMediaTree(filepath.Join(paths.media, stagingDirectory, job.hash)); err != nil {
+			return err
+		}
 		if err := removeStage(paths.media, job.hash); err != nil {
 			return err
 		}
 		return s.Client.Action(ctx, "remove", job.hash, false)
 	}
 	return nil
+}
+
+func (s *Service) confirmImportedFile(mediaRoot, relative string, job job) (int64, error) {
+	if err := s.checkMediaStorage(mediaRoot); err != nil {
+		return 0, err
+	}
+	unconfirmed := func(cause error) error {
+		err := &Error{"DOWNLOAD_IMPORT_UNCONFIRMED", "Импортированный файл не подтверждён по ожидаемому пути и не зарегистрирован в медиатеке. Загрузка сохранена для повторной попытки.", 503}
+		if cause != nil {
+			return fmt.Errorf("%w: %v", err, cause)
+		}
+		return err
+	}
+	target := filepath.Join(mediaRoot, filepath.FromSlash(relative))
+	if err := s.checkMediaTree(target); err != nil {
+		return 0, err
+	}
+	info, err := os.Lstat(target)
+	if err != nil {
+		return 0, unconfirmed(err)
+	}
+	if !info.Mode().IsRegular() || info.Size() != job.size {
+		return 0, unconfirmed(nil)
+	}
+	canonical, err := filepath.EvalSymlinks(target)
+	if err != nil {
+		return 0, unconfirmed(err)
+	}
+	if canonical != target {
+		return 0, unconfirmed(nil)
+	}
+	var fileID int64
+	err = s.DB.QueryRow(`SELECT id FROM media_files WHERE relative_path = ? AND trashed_at IS NULL`,
+		filepath.ToSlash(relative)).Scan(&fileID)
+	if err != nil {
+		return 0, unconfirmed(err)
+	}
+	return fileID, nil
 }
 
 func (s *Service) recordImportResult(hash string, operation int64, cause error) error {

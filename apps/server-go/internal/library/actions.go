@@ -154,6 +154,9 @@ func (s *service) canonicalRoot() (string, error) {
 	if root == "" {
 		return "", &apiError{"MEDIA_NOT_CONFIGURED", "Каталог медиатеки не настроен. Укажите путь в настройках.", 409}
 	}
+	if err := s.checkMediaStorage(root); err != nil {
+		return "", err
+	}
 	return filepath.EvalSymlinks(root)
 }
 
@@ -227,6 +230,9 @@ func (s *service) rename(id int64, input MovieInput, previewOnly bool) (any, err
 	if err != nil {
 		return nil, err
 	}
+	if err := s.checkMediaStorage(root); err != nil {
+		return nil, err
+	}
 	p, err := preview(root, file, input)
 	if err != nil || previewOnly {
 		return p, err
@@ -241,8 +247,14 @@ func (s *service) rename(id int64, input MovieInput, previewOnly bool) (any, err
 	target := absolute(root, p.Target)
 	moved := p.Target != file.path
 	if moved {
-		if err := mediafiles.Move(root, source, target); err != nil {
+		if err := s.checkMediaStorage(source); err != nil {
 			return nil, err
+		}
+		if err := s.checkMediaStorage(target); err != nil {
+			return nil, err
+		}
+		if err := mediafiles.Move(root, source, target); err != nil {
+			return nil, moveConflict(err)
 		}
 	}
 	err = s.transaction(func(tx *sql.Tx) error {
@@ -262,8 +274,16 @@ func (s *service) rename(id int64, input MovieInput, previewOnly bool) (any, err
 		return err
 	})
 	if err != nil {
-		if moved && mediafiles.Move(root, target, source) != nil {
-			return nil, partial("Файл переименован на диске, но база не обновлена и автоматический откат не удался. Запустите сканирование.")
+		if moved {
+			if storageErr := s.checkMediaStorage(target); storageErr != nil {
+				return nil, partial("Файл переименован на диске, но хранилище стало недоступно и автоматический откат не выполнен. Запустите сканирование после восстановления доступа.")
+			}
+			if storageErr := s.checkMediaStorage(source); storageErr != nil {
+				return nil, partial("Файл переименован на диске, но хранилище стало недоступно и автоматический откат не выполнен. Запустите сканирование после восстановления доступа.")
+			}
+			if mediafiles.Move(root, target, source) != nil {
+				return nil, partial("Файл переименован на диске, но база не обновлена и автоматический откат не удался. Запустите сканирование.")
+			}
 		}
 		var expected *apiError
 		if errors.As(err, &expected) {
@@ -272,7 +292,7 @@ func (s *service) rename(id int64, input MovieInput, previewOnly bool) (any, err
 		return nil, &apiError{"MEDIA_FILE_CONFLICT", "Не удалось сохранить новое имя: фильм с такими данными уже существует.", 409}
 	}
 	if moved {
-		if err := cleanParent(root, root, source); err != nil {
+		if err := s.cleanParent(root, root, source); err != nil {
 			return nil, err
 		}
 	}
@@ -288,6 +308,9 @@ func (s *service) moveToTrash(id int64) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := s.checkMediaStorage(root); err != nil {
+		return nil, err
+	}
 	source, _, err := inspect(root, file)
 	if err != nil {
 		return nil, err
@@ -295,19 +318,31 @@ func (s *service) moveToTrash(id int64) (any, error) {
 	now := time.Now().UnixMilli()
 	relative := fmt.Sprintf(".reelshelf-trash/%d-%d/%s", id, now, filepath.Base(file.path))
 	target := absolute(root, relative)
-	if err := mediafiles.Move(root, source, target); err != nil {
+	if err := s.checkMediaStorage(source); err != nil {
 		return nil, err
+	}
+	if err := s.checkMediaStorage(target); err != nil {
+		return nil, err
+	}
+	if err := mediafiles.Move(root, source, target); err != nil {
+		return nil, moveConflict(err)
 	}
 	_, err = s.db.Exec(`UPDATE media_files SET original_relative_path = relative_path,
 		relative_path = ?, trash_relative_path = ?, trashed_at = ? WHERE id = ? AND trashed_at IS NULL`,
 		relative, relative, now, id)
 	if err != nil {
+		if storageErr := s.checkMediaStorage(target); storageErr != nil {
+			return nil, partial("Файл перемещён в служебную корзину, но хранилище стало недоступно и автоматический откат не выполнен. Требуется ручная проверка.")
+		}
+		if storageErr := s.checkMediaStorage(source); storageErr != nil {
+			return nil, partial("Файл перемещён в служебную корзину, но хранилище стало недоступно и автоматический откат не выполнен. Требуется ручная проверка.")
+		}
 		if mediafiles.Move(root, target, source) != nil {
 			return nil, partial("Файл перемещён в служебную корзину, но база не обновлена. Требуется ручная проверка.")
 		}
 		return nil, err
 	}
-	if err := cleanParent(root, root, source); err != nil {
+	if err := s.cleanParent(root, root, source); err != nil {
 		return nil, err
 	}
 	return s.trashState()
@@ -325,6 +360,9 @@ func (s *service) restore(id int64) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := s.checkMediaStorage(root); err != nil {
+		return nil, err
+	}
 	source, target := absolute(root, file.trash), absolute(root, file.original)
 	occupied, err := exists(target)
 	if err != nil {
@@ -333,19 +371,31 @@ func (s *service) restore(id int64) (any, error) {
 	if occupied {
 		return nil, &apiError{"MEDIA_FILE_CONFLICT", "Исходный путь уже занят. Освободите его перед восстановлением.", 409}
 	}
-	if err := mediafiles.Move(root, source, target); err != nil {
+	if err := s.checkMediaStorage(source); err != nil {
 		return nil, err
+	}
+	if err := s.checkMediaStorage(target); err != nil {
+		return nil, err
+	}
+	if err := mediafiles.Move(root, source, target); err != nil {
+		return nil, moveConflict(err)
 	}
 	_, err = s.db.Exec(`UPDATE media_files SET relative_path = original_relative_path,
 		original_relative_path = NULL, trash_relative_path = NULL, trashed_at = NULL, last_seen_at = ?
 		WHERE id = ? AND trashed_at IS NOT NULL`, time.Now().UnixMilli(), id)
 	if err != nil {
+		if storageErr := s.checkMediaStorage(target); storageErr != nil {
+			return nil, partial("Файл восстановлен на диске, но хранилище стало недоступно и автоматический откат не выполнен. Запустите сканирование после восстановления доступа.")
+		}
+		if storageErr := s.checkMediaStorage(source); storageErr != nil {
+			return nil, partial("Файл восстановлен на диске, но хранилище стало недоступно и автоматический откат не выполнен. Запустите сканирование после восстановления доступа.")
+		}
 		if mediafiles.Move(root, target, source) != nil {
 			return nil, partial("Файл восстановлен на диске, но база не обновлена. Запустите сканирование.")
 		}
 		return nil, err
 	}
-	if err := cleanParent(root, root, source); err != nil {
+	if err := s.cleanParent(root, root, source); err != nil {
 		return nil, err
 	}
 	return s.readFile(id)
@@ -363,9 +413,15 @@ func (s *service) delete(id int64) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := s.checkMediaStorage(root); err != nil {
+		return nil, err
+	}
 	target, boundary := absolute(root, file.trash), filepath.Join(root, ".reelshelf-trash")
 	if !inside(boundary, target) {
 		return nil, &apiError{"PATH_OUTSIDE_TRASH", "Удаляемый файл находится за пределами корзины.", 400}
+	}
+	if err := s.checkMediaStorage(target); err != nil {
+		return nil, err
 	}
 	if err := mediafiles.Delete(root, target); err != nil {
 		return nil, err
@@ -373,18 +429,28 @@ func (s *service) delete(id int64) (any, error) {
 	if _, err := s.db.Exec("DELETE FROM media_files WHERE id = ?", id); err != nil {
 		return nil, partial("Файл удалён с диска, но запись осталась в базе. Запустите сканирование.")
 	}
-	if err := cleanParent(root, boundary, target); err != nil {
+	if err := s.cleanParent(root, boundary, target); err != nil {
 		return nil, err
 	}
 	return map[string]bool{"deleted": true}, nil
 }
 
-func cleanParent(root, boundary, file string) error {
+func (s *service) cleanParent(root, boundary, file string) error {
 	parent := filepath.Dir(file)
 	if inside(boundary, parent) {
+		if err := s.checkMediaStorage(parent); err != nil {
+			return err
+		}
 		return mediafiles.RemoveEmptyDirectory(root, parent)
 	}
 	return nil
+}
+
+func moveConflict(err error) error {
+	if errors.Is(err, mediafiles.ErrTargetExists) {
+		return &apiError{"MEDIA_FILE_CONFLICT", "Файл или каталог с итоговым именем уже существует.", 409}
+	}
+	return err
 }
 
 func partial(message string) error {

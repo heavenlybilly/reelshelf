@@ -163,6 +163,39 @@ load_saved_paths() {
     media_mount=$(env_get MEDIA_MOUNT "$saved_media_mount"); download_mount=$(env_get DOWNLOADS_MOUNT "$saved_download_mount")
     media_dir=${media_dir:-/srv/reelshelf/media}; download_dir=${download_dir:-/srv/reelshelf/downloads}
 }
+configure_transmission_mount_guard() {
+    local download_mount download_dir dropin mount_unit
+    systemctl cat transmission-daemon.service >/dev/null 2>&1 || return 0
+    load_saved_paths
+    dropin=/etc/systemd/system/transmission-daemon.service.d/reelshelf-mount.conf
+    if [[ -z $download_mount || $download_mount == none ]]; then
+        if [[ -f $dropin ]]; then
+            rm -f -- "$dropin"
+            rmdir --ignore-fail-on-non-empty -- "$(dirname "$dropin")" 2>/dev/null || true
+            systemctl daemon-reload
+        fi
+        return 0
+    fi
+    mount_unit=$(systemd-escape --path --suffix=mount -- "$download_mount")
+    install -d -m 0755 "$(dirname "$dropin")"
+    {
+        cat <<UNIT
+# Managed by the ReelShelf installer. Transmission settings.json is not modified.
+[Unit]
+Description=Require ReelShelf mandatory download storage
+RequiresMountsFor=$(unit_path "$download_dir")
+BindsTo=$mount_unit
+After=$mount_unit
+StartLimitIntervalSec=0
+
+[Service]
+ExecStartPre=/usr/bin/mountpoint -q -- $(unit_path "$download_mount")
+Restart=always
+RestartSec=3
+UNIT
+    } > "$dropin"
+    systemctl daemon-reload
+}
 
 save_paths() {
     install -d -m 0750 "$CONFIG"
@@ -269,7 +302,7 @@ transmission_action() {
     apt_missing python3 sqlite3 util-linux
     account_action
     load_saved_paths
-    local mode url username password local_account settings candidate rpc_port dropin
+    local mode url username password local_account settings candidate rpc_port
     local default_mode=existing
     if [[ -z $(env_get TRANSMISSION_URL) ]] && ! systemctl cat transmission-daemon.service >/dev/null 2>&1; then default_mode=local; fi
     mode=$(ask 'Transmission: local (установить/настроить), existing (подключить), check (проверить), skip (отключить)' "$default_mode")
@@ -290,6 +323,7 @@ transmission_action() {
                 id "$local_account" >/dev/null || { die 'Пользователь не существует.'; return 1; }
                 usermod -aG "$ACCOUNT" "$local_account"
                 if [[ -d $download_dir ]] && ! can_write "$local_account" "$download_dir"; then permission_hint "$download_dir"; die 'Transmission не может записывать в каталог загрузок.'; return 1; fi
+                configure_transmission_mount_guard
                 if confirm 'Перезапустить локальный transmission-daemon для применения группы?'; then systemctl restart transmission-daemon.service; fi
             fi
             ;;
@@ -338,17 +372,7 @@ path.write_text(json.dumps(settings, indent=4)+"\n")
                 systemctl start transmission-daemon.service || true
                 die 'Не удалось обновить настройки Transmission.'; return 1
             fi
-            dropin=/etc/systemd/system/transmission-daemon.service.d/reelshelf-mount.conf
-            if [[ $download_mount != none && -n $download_mount ]]; then
-                install -d -m 0755 "$(dirname "$dropin")"
-                {
-                    printf '[Unit]\nStartLimitIntervalSec=0\nRequiresMountsFor=%s\n' "$(unit_path "$download_dir")"
-                    printf '\n[Service]\nExecStartPre=/usr/bin/mountpoint -q -- %s\nRestart=on-failure\nRestartSec=3\n' "$(unit_path "$download_mount")"
-                } > "$dropin"
-            elif [[ -f $dropin ]]; then
-                rm -- "$dropin"
-            fi
-            systemctl daemon-reload
+            configure_transmission_mount_guard
             systemctl enable --now transmission-daemon.service
             url=http://127.0.0.1:$rpc_port/transmission/rpc
             ;;
@@ -455,6 +479,7 @@ full_action() {
 }
 repair_action() {
     paths_action
+    configure_transmission_mount_guard
     local root; root=$(installed_root) || { say 'Каталоги подготовлены. Для сборки выберите полную установку.'; return 0; }
     write_service "$root"
     initialize_paths

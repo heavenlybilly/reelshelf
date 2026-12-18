@@ -14,20 +14,57 @@ import (
 
 	"reelshelf/server/internal/mediascan"
 	"reelshelf/server/internal/reconciliation"
+	"reelshelf/server/internal/storage"
 )
 
 type activeScan struct {
 	id   int64
 	done chan struct{}
+	err  error
 }
 
 type service struct {
-	db     *sql.DB
-	ctx    context.Context
-	tmdb   bool
-	mu     sync.Mutex
-	scan   *activeScan
-	events func(string)
+	db      *sql.DB
+	ctx     context.Context
+	tmdb    bool
+	mu      sync.Mutex
+	scan    *activeScan
+	events  func(string)
+	storage *storage.Guard
+}
+
+func (s *service) SetStorage(guard *storage.Guard) {
+	s.storage = guard
+}
+
+func mediaStorageError(err error) error {
+	if errors.Is(err, storage.ErrPathOutsideMount) {
+		return &apiError{"MEDIA_PATH_OUTSIDE_MOUNT", "Каталог медиатеки находится вне обязательной точки монтирования.", 409}
+	}
+	if errors.Is(err, storage.ErrMountIdentityMismatch) {
+		return fmt.Errorf("%w: %w", &apiError{"MEDIA_STORAGE_MISMATCH", "Подключено другое хранилище вместо ожидаемого тома медиатеки.", 503}, err)
+	}
+	return fmt.Errorf("%w: %w", &apiError{"MEDIA_STORAGE_UNAVAILABLE", "Обязательное хранилище медиатеки недоступно. Проверьте точку монтирования.", 503}, err)
+}
+
+func (s *service) checkMediaStorage(path string) error {
+	if s.storage == nil {
+		return nil
+	}
+	if err := s.storage.CheckMedia(path); err != nil {
+		return mediaStorageError(err)
+	}
+	return nil
+}
+
+func (s *service) checkMediaTree(path string) error {
+	if s.storage == nil {
+		return nil
+	}
+	if err := s.storage.CheckMediaTree(path); err != nil {
+		return mediaStorageError(err)
+	}
+	return nil
 }
 
 func (s *service) mediaRoot() (string, error) {
@@ -48,6 +85,9 @@ func (s *service) start(trigger string) (*activeScan, error) {
 	}
 	if root == "" {
 		return nil, &apiError{"MEDIA_NOT_CONFIGURED", "Каталог медиатеки не настроен. Укажите путь в настройках.", 409}
+	}
+	if err := s.checkMediaTree(root); err != nil {
+		return nil, err
 	}
 	if s.scan != nil {
 		return s.scan, nil
@@ -92,7 +132,15 @@ func (s *service) running() *activeScan {
 }
 
 func (s *service) perform(scan *activeScan, operation int64, root string) {
-	result, err := scanFiles(s.ctx, root)
+	var result mediascan.Result
+	var err error
+	code := "SCAN_FILE_UNAVAILABLE"
+	if storageErr := s.checkMediaTree(root); storageErr != nil {
+		err = storageErr
+		code = "MEDIA_STORAGE_UNAVAILABLE"
+	} else {
+		result, err = scanFiles(s.ctx, root)
+	}
 	// Publish the terminal status before accepting another scan.
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -103,7 +151,23 @@ func (s *service) perform(scan *activeScan, operation int64, root string) {
 	if err == nil {
 		err = s.ctx.Err()
 	}
-	code := "SCAN_FILE_UNAVAILABLE"
+	if err == nil {
+		// Хранилище могло отключиться или получить вложенное монтирование во
+		// время обхода: результат нельзя применять до повторной проверки дерева
+		// и каждого фактически найденного пути.
+		if storageErr := s.checkMediaTree(root); storageErr != nil {
+			err = storageErr
+			code = "MEDIA_STORAGE_UNAVAILABLE"
+		} else {
+			for path := range result.Discovered {
+				if storageErr := s.checkMediaStorage(filepath.Join(root, filepath.FromSlash(path))); storageErr != nil {
+					err = storageErr
+					code = "MEDIA_STORAGE_UNAVAILABLE"
+					break
+				}
+			}
+		}
+	}
 	if err == nil {
 		files := make([]mediascan.File, 0, len(result.Discovered))
 		for _, path := range slices.Sorted(maps.Keys(result.Discovered)) {
@@ -113,11 +177,15 @@ func (s *service) perform(scan *activeScan, operation int64, root string) {
 		code = "MEDIA_RECONCILIATION_FAILED"
 	}
 	if err != nil {
+		scan.err = err
 		s.failScan(scan.id, operation, code, err)
 		return
 	}
 	if len(result.Failures) != 0 {
 		message := fmt.Sprintf("Сканирование завершено, но не удалось обработать объектов: %d.", len(result.Failures))
+		// Частичный обход не подтверждает полноту библиотеки: вызывающая
+		// сторона должна увидеть ошибку и не удалять исходные данные.
+		scan.err = fmt.Errorf("scan completed with %d file errors", len(result.Failures))
 		s.finishOperation(operation, "partial", message)
 	} else {
 		s.finishOperation(operation, "completed", nil)

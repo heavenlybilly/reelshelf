@@ -2,8 +2,10 @@ package downloads
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"time"
 )
 
@@ -29,11 +31,14 @@ func (s *Service) Watch(ctx context.Context) {
 }
 
 func (s *Service) poll(ctx context.Context) error {
-	jobs, err := s.trackedJobs()
+	paths, err := s.paths()
 	if err != nil {
 		return err
 	}
-	paths, err := s.paths()
+	if err := s.resumePendingAdds(ctx); err != nil {
+		return err
+	}
+	jobs, err := s.trackedJobs()
 	if err != nil {
 		return err
 	}
@@ -56,9 +61,45 @@ func (s *Service) poll(ctx context.Context) error {
 	return nil
 }
 
+func (s *Service) resumePendingAdds(ctx context.Context) error {
+	rows, err := s.DB.Query("SELECT hash FROM download_jobs WHERE add_pending <> 0 ORDER BY created_at")
+	if err != nil {
+		return err
+	}
+	var hashes []string
+	for rows.Next() {
+		var hash string
+		if err := rows.Scan(&hash); err != nil {
+			rows.Close()
+			return err
+		}
+		hashes = append(hashes, hash)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	for _, hash := range hashes {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if _, err := s.resumeAdd(ctx, hash, nil); err != nil {
+			var public *Error
+			// Если торрент ещё не дошёл до Transmission, нужен повторный Add
+			// с torrent-файлом; не считаем это ошибкой фонового цикла.
+			if errors.As(err, &public) && public.Code == "DOWNLOAD_ADD_INCOMPLETE" {
+				continue
+			}
+			fmt.Fprintln(os.Stderr, "download watcher:", err)
+		}
+	}
+	return nil
+}
+
 func (s *Service) trackedJobs() ([]trackedJob, error) {
 	rows, err := s.DB.Query(`SELECT hash, status, selected_file_index FROM download_jobs
-		WHERE status IN ('downloading', 'ready', 'seeding', 'seeding_library', 'completed')
+		WHERE add_pending = 0 AND status IN ('downloading', 'ready', 'seeding', 'seeding_library', 'completed')
 		ORDER BY created_at`)
 	if err != nil {
 		return nil, err
@@ -78,11 +119,17 @@ func (s *Service) trackedJobs() ([]trackedJob, error) {
 func (s *Service) updateJob(ctx context.Context, job trackedJob, torrent Object, media string) error {
 	switch {
 	case job.state == "completed" && torrent != nil:
+		if err := s.checkMediaTree(filepath.Join(media, stagingDirectory, job.hash)); err != nil {
+			return err
+		}
 		if err := removeStage(media, job.hash); err != nil {
 			return err
 		}
 		return s.Client.Action(ctx, "remove", job.hash, false)
 	case job.state == "seeding_library" && torrent == nil:
+		if err := s.checkMediaTree(filepath.Join(media, stagingDirectory, job.hash)); err != nil {
+			return err
+		}
 		if err := removeStage(media, job.hash); err != nil {
 			return err
 		}

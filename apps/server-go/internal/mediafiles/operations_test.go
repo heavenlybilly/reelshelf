@@ -71,3 +71,86 @@ func TestDirectoryCleanupPreservesNonEmptyDirectory(t *testing.T) {
 		t.Fatalf("stat after cleanup: %v", err)
 	}
 }
+
+func TestMoveRefusesExistingTargetWithoutOverwrite(t *testing.T) {
+	root := t.TempDir()
+	source := filepath.Join(root, "source.mkv")
+	target := filepath.Join(root, "target.mkv")
+	if err := os.WriteFile(source, []byte("source"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte("target"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	err := Move(root, source, target)
+	if !errors.Is(err, ErrTargetExists) {
+		t.Fatalf("expected target conflict, got %v", err)
+	}
+	for path, want := range map[string]string{source: "source", target: "target"} {
+		got, err := os.ReadFile(path)
+		if err != nil || string(got) != want {
+			t.Fatalf("%s changed: %q, %v", path, got, err)
+		}
+	}
+}
+
+func TestConcurrentMoveToSameTargetNeverOverwrites(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "target.mkv")
+	const workers = 8
+	sources := make([]string, workers)
+	contents := make([]string, workers)
+	for i := range workers {
+		sources[i] = filepath.Join(root, "source-"+string(rune('a'+i))+".mkv")
+		contents[i] = "movie-" + string(rune('a'+i))
+		if err := os.WriteFile(sources[i], []byte(contents[i]), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start := make(chan struct{})
+	results := make(chan error, workers)
+	for i := range workers {
+		go func(source string) {
+			<-start
+			results <- Move(root, source, target)
+		}(sources[i])
+	}
+	close(start)
+	winner := -1
+	for range workers {
+		err := <-results
+		if err == nil {
+			if winner != -1 {
+				t.Fatal("more than one move succeeded")
+			}
+			for i, source := range sources {
+				if _, statErr := os.Stat(source); errors.Is(statErr, fs.ErrNotExist) {
+					winner = i
+				}
+			}
+			continue
+		}
+		if !errors.Is(err, ErrTargetExists) && !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("unexpected conflict error: %v", err)
+		}
+	}
+	if winner == -1 {
+		t.Fatal("no move succeeded")
+	}
+	got, err := os.ReadFile(target)
+	if err != nil || string(got) != contents[winner] {
+		t.Fatalf("target changed: %q, %v; want %q", got, err, contents[winner])
+	}
+	for i, source := range sources {
+		if i == winner {
+			if _, err := os.Stat(source); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("winner source still exists: %v", err)
+			}
+			continue
+		}
+		data, err := os.ReadFile(source)
+		if err != nil || string(data) != contents[i] {
+			t.Fatalf("loser source %d changed: %q, %v", i, data, err)
+		}
+	}
+}

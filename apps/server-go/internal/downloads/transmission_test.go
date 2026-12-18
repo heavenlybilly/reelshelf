@@ -2,12 +2,15 @@ package downloads
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -16,43 +19,528 @@ func (fn roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return fn(req)
 }
 
-func TestReadFilesRefreshesTransmissionSession(t *testing.T) {
-	client := NewClient(Options{BaseURL: "http://transmission.invalid", Username: "reelshelf", Password: "test", TimeoutMs: 1000})
-	calls := 0
-	client.http.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		calls++
-		user, password, ok := req.BasicAuth()
-		if !ok || user != "reelshelf" || password != "test" {
-			t.Error("missing Transmission credentials")
+type rpcTestFile struct {
+	name    string
+	length  int64
+	wanted  bool
+	started bool
+}
+
+type rpcTestTorrent struct {
+	hash        string
+	name        string
+	downloadDir string
+	labels      []string
+	files       []rpcTestFile
+	started     bool
+}
+
+type rpcTestServer struct {
+	mu         sync.Mutex
+	t          *testing.T
+	version    string
+	modern     bool
+	token      string
+	authorized bool
+	rotateAt   int
+	successes  int
+	torrents   map[string]*rpcTestTorrent
+	methods    []string
+}
+
+func newRPCTestServer(t *testing.T, version string) *rpcTestServer {
+	t.Helper()
+	return &rpcTestServer{
+		t: t, version: version, modern: version == "4.1",
+		token: "initial-token", torrents: make(map[string]*rpcTestTorrent),
+	}
+}
+
+var legacyMethods = map[string]bool{
+	"session-get": true, "free-space": true, "torrent-get": true, "torrent-add": true,
+	"torrent-set": true, "torrent-rename-path": true, "torrent-set-location": true,
+	"torrent-start": true, "torrent-stop": true, "torrent-remove": true,
+	"torrent-verify": true, "torrent-reannounce": true,
+}
+
+var modernMethods = map[string]bool{
+	"session_get": true, "free_space": true, "torrent_get": true, "torrent_add": true,
+	"torrent_set": true, "torrent_rename_path": true, "torrent_set_location": true,
+	"torrent_start": true, "torrent_stop": true, "torrent_remove": true,
+	"torrent_verify": true, "torrent_reannounce": true,
+}
+
+var legacyFields = map[string]bool{
+	"activityDate": true, "addedDate": true, "downloadDir": true, "downloadedEver": true,
+	"eta": true, "hashString": true, "labels": true, "isStalled": true, "leftUntilDone": true,
+	"name": true, "peersConnected": true, "peersSendingToUs": true, "percentDone": true,
+	"rateDownload": true, "rateUpload": true, "queuePosition": true, "status": true,
+	"totalSize": true, "trackerStats": true, "errorString": true, "uploadRatio": true,
+	"files": true, "fileStats": true,
+}
+
+var modernFields = map[string]bool{
+	"activity_date": true, "added_date": true, "download_dir": true, "downloaded_ever": true,
+	"eta": true, "hash_string": true, "labels": true, "is_stalled": true, "left_until_done": true,
+	"name": true, "peers_connected": true, "peers_sending_to_us": true, "percent_done": true,
+	"rate_download": true, "rate_upload": true, "queue_position": true, "status": true,
+	"total_size": true, "tracker_stats": true, "error_string": true, "upload_ratio": true,
+	"files": true, "file_stats": true,
+}
+
+func (s *rpcTestServer) RoundTrip(req *http.Request) (*http.Response, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	user, pass, ok := req.BasicAuth()
+	if s.authorized && (!ok || user != "reelshelf" || pass != "secret") {
+		return &http.Response{StatusCode: http.StatusUnauthorized, Body: io.NopCloser(strings.NewReader(""))}, nil
+	}
+	if req.Header.Get("X-Transmission-Session-Id") != s.token {
+		headers := http.Header{"X-Transmission-Session-Id": []string{s.token}}
+		if s.modern {
+			headers.Set("X-Transmission-Rpc-Version", "6.0.0")
 		}
-		var payload struct {
-			Method    string
-			Arguments map[string]json.RawMessage
+		return &http.Response{StatusCode: http.StatusConflict, Header: headers, Body: io.NopCloser(strings.NewReader(""))}, nil
+	}
+	raw, err := io.ReadAll(req.Body)
+	if err != nil {
+		return nil, err
+	}
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		s.t.Errorf("%s: invalid JSON request: %v", s.version, err)
+		return rpcErrorResponse(s.modern, 0), nil
+	}
+	id := any(0)
+	var method string
+	var args map[string]any
+	if s.modern {
+		if _, ok := payload["arguments"]; ok {
+			s.t.Errorf("%s: modern server received legacy arguments envelope", s.version)
 		}
-		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
-			t.Fatal(err)
+		if string(payload["jsonrpc"]) != `"2.0"` {
+			s.t.Errorf("%s: missing jsonrpc 2.0: %s", s.version, raw)
 		}
-		if payload.Method != "torrent-get" || string(payload.Arguments["ids"]) != `["test-hash"]` {
-			t.Errorf("unexpected RPC request: %+v", payload)
+		_ = json.Unmarshal(payload["id"], &id)
+		_ = json.Unmarshal(payload["params"], &args)
+		_ = json.Unmarshal(payload["method"], &method)
+		if !modernMethods[method] {
+			s.t.Errorf("%s: unsupported modern method %q", s.version, method)
+			return rpcErrorResponse(true, id), nil
 		}
-		if calls == 1 {
-			return &http.Response{StatusCode: 409, Header: http.Header{
-				"X-Transmission-Session-Id": []string{"new-session"},
-			}, Body: io.NopCloser(strings.NewReader(""))}, nil
+	} else {
+		if _, ok := payload["jsonrpc"]; ok {
+			s.t.Errorf("%s: legacy server received jsonrpc envelope", s.version)
 		}
-		if req.Header.Get("X-Transmission-Session-Id") != "new-session" {
-			t.Error("session ID was not reused")
+		if _, ok := payload["params"]; ok {
+			s.t.Errorf("%s: legacy server received params instead of arguments", s.version)
 		}
-		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{
-			"result": "success", "arguments": {"torrents": [{
-				"files": [{"length": 10, "bytesCompleted": 4, "name": "film.mkv"}],
-				"fileStats": [{"priority": 1}]
-			}]}
-		}`))}, nil
-	})
-	files, err := client.ReadFiles(context.Background(), "test-hash")
-	if err != nil || len(files) != 1 || files[0].Progress != 0.4 || files[0].Priority != 2 || calls != 2 {
-		t.Fatalf("read files: %v, %v, %d calls", files, err, calls)
+		_ = json.Unmarshal(payload["arguments"], &args)
+		_ = json.Unmarshal(payload["method"], &method)
+		if !legacyMethods[method] {
+			s.t.Errorf("%s: unsupported legacy method %q", s.version, method)
+			return rpcErrorResponse(false, id), nil
+		}
+	}
+	if args == nil {
+		args = map[string]any{}
+	}
+	if err := s.validate(method, args); err != nil {
+		s.t.Errorf("%s: %s: %v", s.version, method, err)
+		return rpcErrorResponse(s.modern, id), nil
+	}
+	result := s.dispatch(method, args)
+	s.methods = append(s.methods, method)
+	s.successes++
+	if s.rotateAt > 0 && s.successes == s.rotateAt {
+		s.token = "rotated-token"
+	}
+	if s.modern {
+		body, _ := json.Marshal(Object{"jsonrpc": "2.0", "id": id, "result": result})
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(string(body)))}, nil
+	}
+	body, _ := json.Marshal(Object{"result": "success", "arguments": result})
+	return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(string(body)))}, nil
+}
+
+func rpcErrorResponse(modern bool, id any) *http.Response {
+	var body []byte
+	if modern {
+		body, _ = json.Marshal(Object{"jsonrpc": "2.0", "id": id, "error": Object{"code": -32601, "message": "unsupported"}})
+	} else {
+		body = []byte(`{"result":"unsupported"}`)
+	}
+	return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(string(body)))}
+}
+
+func (s *rpcTestServer) validate(method string, args map[string]any) error {
+	legacy := !s.modern
+	switch method {
+	case "session-get", "session_get":
+		return onlyKeys(args, "fields")
+	case "free-space", "free_space":
+		if args["path"] == nil {
+			return errors.New("path missing")
+		}
+		return onlyKeys(args, "path")
+	case "torrent-get", "torrent_get":
+		fields, ok := args["fields"].([]any)
+		if !ok || len(fields) == 0 {
+			return errors.New("fields missing")
+		}
+		for _, raw := range fields {
+			field, ok := raw.(string)
+			if !ok {
+				return errors.New("field is not string")
+			}
+			valid := modernFields
+			if legacy {
+				valid = legacyFields
+			}
+			if !valid[field] {
+				return &unsupportedFieldError{field}
+			}
+		}
+		if ids, ok := args["ids"]; ok {
+			if _, ok := ids.([]any); !ok {
+				return errors.New("ids is not array")
+			}
+		}
+		return onlyKeys(args, "ids", "fields", "format")
+	case "torrent-add", "torrent_add":
+		dir := "download-dir"
+		if s.modern {
+			dir = "download_dir"
+		}
+		if args[dir] == nil {
+			return errors.New("download dir missing")
+		}
+		return onlyKeys(args, dir, "metainfo", "paused")
+	case "torrent-set", "torrent_set":
+		if legacy {
+			return onlyKeys(args, "ids", "labels", "files-wanted", "files-unwanted")
+		}
+		return onlyKeys(args, "ids", "labels", "files_wanted", "files_unwanted")
+	case "torrent-rename-path", "torrent_rename_path":
+		return onlyKeys(args, "ids", "path", "name")
+	case "torrent-set-location", "torrent_set_location":
+		return onlyKeys(args, "ids", "location", "move")
+	case "torrent-remove", "torrent_remove":
+		if legacy {
+			return onlyKeys(args, "ids", "delete-local-data")
+		}
+		return onlyKeys(args, "ids", "delete_local_data")
+	case "torrent-start", "torrent_stop", "torrent-stop", "torrent-verify", "torrent_verify", "torrent-reannounce", "torrent_reannounce":
+		return onlyKeys(args, "ids")
+	}
+	return nil
+}
+
+type unsupportedFieldError struct{ field string }
+
+func (e *unsupportedFieldError) Error() string { return "unsupported field " + e.field }
+
+func onlyKeys(args map[string]any, allowed ...string) error {
+	set := make(map[string]bool, len(allowed))
+	for _, key := range allowed {
+		set[key] = true
+	}
+	for key := range args {
+		if !set[key] {
+			return &unsupportedFieldError{key}
+		}
+	}
+	return nil
+}
+
+func (s *rpcTestServer) dispatch(method string, args map[string]any) Object {
+	base := func(name string) string { return name }
+	if s.modern {
+		base = func(name string) string { return strings.ReplaceAll(name, "-", "_") }
+	}
+	switch method {
+	case "session-get", "session_get":
+		if s.modern {
+			return Object{"version": "4.1.0 (test)", "rpc_version_semver": "6.0.0", "rpc_version": 18}
+		}
+		number := 16
+		semver := "5.2.0"
+		version := "3.00 (test)"
+		if s.version == "4.0" {
+			number, semver, version = 17, "5.3.0", "4.0.6 (test)"
+		}
+		return Object{"version": version, "rpc-version": number, "rpc-version-semver": semver}
+	case "free-space", "free_space":
+		if s.modern {
+			return Object{"path": args["path"], "size_bytes": 1 << 30, "total_size": 2 << 30}
+		}
+		return Object{"path": args["path"], "size-bytes": 1 << 30}
+	case "torrent-get", "torrent_get":
+		ids, byID := args["ids"].([]any)
+		rows := []any{}
+		for hash, torrent := range s.torrents {
+			if byID {
+				if len(ids) == 0 || ids[0] != hash {
+					continue
+				}
+			}
+			rows = append(rows, s.torrentRow(torrent))
+		}
+		return Object{"torrents": rows}
+	case "torrent-add", "torrent_add":
+		encoded, _ := args["metainfo"].(string)
+		data, _ := base64.StdEncoding.DecodeString(encoded)
+		preview, _ := ParseTorrent(data)
+		if _, exists := s.torrents[preview.Hash]; exists {
+			if s.modern {
+				return Object{"torrent_duplicate": s.torrentInfo(s.torrents[preview.Hash])}
+			}
+			return Object{"torrent-duplicate": s.torrentInfo(s.torrents[preview.Hash])}
+		}
+		dirKey := "download-dir"
+		if s.modern {
+			dirKey = "download_dir"
+		}
+		dir, _ := args[dirKey].(string)
+		torrent := &rpcTestTorrent{hash: preview.Hash, name: "Film (2016)", downloadDir: dir}
+		for _, file := range preview.Files {
+			torrent.files = append(torrent.files, rpcTestFile{name: file.Name, length: file.Size, wanted: true})
+		}
+		s.torrents[preview.Hash] = torrent
+		addedKey := "torrent-added"
+		if s.modern {
+			addedKey = "torrent_added"
+		}
+		return Object{addedKey: s.torrentInfo(torrent)}
+	case "torrent-set", "torrent_set":
+		ids, _ := args["ids"].([]any)
+		for _, raw := range ids {
+			torrent := s.torrents[raw.(string)]
+			if torrent == nil {
+				continue
+			}
+			if labels, ok := args["labels"].([]any); ok {
+				torrent.labels = anyStrings(labels)
+			}
+			wantedKey, unwantedKey := "files-wanted", "files-unwanted"
+			if s.modern {
+				wantedKey, unwantedKey = "files_wanted", "files_unwanted"
+			}
+			if wanted, ok := args[wantedKey]; ok {
+				applyWantedRPC(torrent.files, wanted, true)
+			}
+			if unwanted, ok := args[unwantedKey]; ok {
+				applyWantedRPC(torrent.files, unwanted, false)
+			}
+		}
+		return Object{}
+	case "torrent-rename-path", "torrent_rename_path":
+		ids, _ := args["ids"].([]any)
+		path, _ := args["path"].(string)
+		name, _ := args["name"].(string)
+		for _, raw := range ids {
+			torrent := s.torrents[raw.(string)]
+			if torrent == nil {
+				continue
+			}
+			for i := range torrent.files {
+				if torrent.files[i].name == path {
+					torrent.files[i].name = name
+				}
+			}
+		}
+		return Object{"path": path, "name": name, "id": 1}
+	case "torrent-set-location", "torrent_set_location":
+		ids, _ := args["ids"].([]any)
+		location, _ := args["location"].(string)
+		for _, raw := range ids {
+			if torrent := s.torrents[raw.(string)]; torrent != nil {
+				torrent.downloadDir = location
+			}
+		}
+		return Object{}
+	case "torrent-start", "torrent_start":
+		ids, _ := args["ids"].([]any)
+		for _, raw := range ids {
+			if torrent := s.torrents[raw.(string)]; torrent != nil {
+				torrent.started = true
+			}
+		}
+		return Object{}
+	case "torrent-stop", "torrent_stop":
+		ids, _ := args["ids"].([]any)
+		for _, raw := range ids {
+			if torrent := s.torrents[raw.(string)]; torrent != nil {
+				torrent.started = false
+			}
+		}
+		return Object{}
+	case "torrent-remove", "torrent_remove":
+		ids, _ := args["ids"].([]any)
+		for _, raw := range ids {
+			delete(s.torrents, raw.(string))
+		}
+		return Object{}
+	case "torrent-verify", "torrent_verify", "torrent-reannounce", "torrent_reannounce":
+		return Object{}
+	}
+	_ = base
+	return Object{}
+}
+
+func (s *rpcTestServer) torrentInfo(torrent *rpcTestTorrent) Object {
+	if s.modern {
+		return Object{"hash_string": torrent.hash, "name": torrent.name}
+	}
+	return Object{"hashString": torrent.hash, "name": torrent.name}
+}
+
+func (s *rpcTestServer) torrentRow(torrent *rpcTestTorrent) Object {
+	files := make([]any, len(torrent.files))
+	stats := make([]any, len(torrent.files))
+	var total int64
+	for i, file := range torrent.files {
+		completed := int64(0)
+		if torrent.started {
+			completed = file.length
+		}
+		total += file.length
+		if s.modern {
+			files[i] = Object{"name": file.name, "length": file.length, "bytes_completed": completed}
+			stats[i] = Object{"priority": 1, "wanted": file.wanted}
+		} else {
+			files[i] = Object{"name": file.name, "length": file.length, "bytesCompleted": completed}
+			var wanted any = file.wanted
+			if s.version == "4.0" {
+				if file.wanted {
+					wanted = 1
+				} else {
+					wanted = 0
+				}
+			}
+			stats[i] = Object{"priority": 1, "wanted": wanted}
+		}
+	}
+	progress := 0.0
+	if torrent.started {
+		progress = 1
+	}
+	labels := stringSliceAny(torrent.labels)
+	status := 0
+	if torrent.started {
+		status = 6
+	}
+	if s.modern {
+		return Object{
+			"activity_date": 1, "added_date": 1, "download_dir": torrent.downloadDir,
+			"downloaded_ever": total, "eta": 0, "hash_string": torrent.hash, "labels": labels,
+			"is_stalled": false, "left_until_done": 0, "name": torrent.name,
+			"peers_connected": 0, "peers_sending_to_us": 0, "percent_done": progress,
+			"rate_download": 0, "rate_upload": 0, "queue_position": 0, "status": status,
+			"total_size": total, "tracker_stats": []any{}, "error_string": "",
+			"upload_ratio": 0, "files": files, "file_stats": stats,
+		}
+	}
+	return Object{
+		"activityDate": 1, "addedDate": 1, "downloadDir": torrent.downloadDir,
+		"downloadedEver": total, "eta": 0, "hashString": torrent.hash, "labels": labels,
+		"isStalled": false, "leftUntilDone": 0, "name": torrent.name,
+		"peersConnected": 0, "peersSendingToUs": 0, "percentDone": progress,
+		"rateDownload": 0, "rateUpload": 0, "queuePosition": 0, "status": status,
+		"totalSize": total, "trackerStats": []any{}, "errorString": "",
+		"uploadRatio": 0, "files": files, "fileStats": stats,
+	}
+}
+
+func applyWantedRPC(files []rpcTestFile, raw any, wanted bool) {
+	values, ok := raw.([]any)
+	if !ok {
+		return
+	}
+	for _, value := range values {
+		if index, ok := value.(float64); ok && int(index) >= 0 && int(index) < len(files) {
+			files[int(index)].wanted = wanted
+		}
+	}
+}
+
+func TestRPCProtocolCompatibility(t *testing.T) {
+	for _, version := range []string{"3.0", "4.0", "4.1"} {
+		t.Run(version, func(t *testing.T) {
+			server := newRPCTestServer(t, version)
+			server.rotateAt = 3
+			client := NewClient(Options{
+				BaseURL: "http://transmission.invalid", Username: "reelshelf", Password: "secret", TimeoutMs: 1000,
+			})
+			server.authorized = true
+			client.http.Transport = server
+			ctx := context.Background()
+			state, err := client.ReadState(ctx, "/downloads", true)
+			if err != nil || state.Connection["status"] != "connected" {
+				t.Fatalf("ReadState: %v, %v", state, err)
+			}
+			torrent, hash := makeMultiTestTorrent(t, []string{"a.mkv", "b.mkv"}, []int{5, 7})
+			added, err := client.Add(ctx, "/downloads", AddInput{
+				OriginalTitle: "Film", ReleaseYear: 2016, SelectedIndex: 1,
+				Metainfo: base64.StdEncoding.EncodeToString(torrent),
+			})
+			if err != nil || added["hash"] != hash {
+				t.Fatalf("Add: %v, %v", added, err)
+			}
+			files, err := client.ReadFiles(ctx, hash)
+			if err != nil || len(files) != 2 || files[1].Name != "Film (2016).mkv" {
+				t.Fatalf("ReadFiles: %+v, %v", files, err)
+			}
+			for _, action := range []string{"start", "stop", "verify", "reannounce"} {
+				if err := client.Action(ctx, action, hash, false); err != nil {
+					t.Fatalf("Action %s: %v", action, err)
+				}
+			}
+			if _, err := client.call(ctx, "torrent-set-location", Object{
+				"ids": []string{hash}, "location": "/media/Film (2016)", "move": true,
+			}); err != nil {
+				t.Fatalf("set-location: %v", err)
+			}
+			if err := client.Action(ctx, "remove", hash, true); err != nil {
+				t.Fatalf("remove: %v", err)
+			}
+			state, err = client.ReadState(ctx, "/downloads", true)
+			if err != nil || len(state.Torrents) != 0 {
+				t.Fatalf("state after remove: %v, %v", state.Torrents, err)
+			}
+		})
+	}
+}
+
+func TestMutatingRPCTimeoutIsNotRetried(t *testing.T) {
+	for _, method := range []string{"torrent-add", "torrent-set-location", "torrent-remove"} {
+		t.Run(method, func(t *testing.T) {
+			client := NewClient(Options{BaseURL: "http://transmission.invalid", TimeoutMs: 1000})
+			calls := 0
+			client.http.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				var rpc struct{ Method string }
+				if err := json.NewDecoder(req.Body).Decode(&rpc); err != nil {
+					t.Fatal(err)
+				}
+				if rpc.Method == "session-get" {
+					return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(
+						`{"result":"success","arguments":{"version":"3.00","rpc-version":16}}`))}, nil
+				}
+				if rpc.Method == method {
+					calls++
+					return nil, context.DeadlineExceeded
+				}
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"result":"success","arguments":{}}`))}, nil
+			})
+			_, err := client.call(context.Background(), method, Object{})
+			var public *Error
+			if !errors.As(err, &public) || public.Code != "TRANSMISSION_UNAVAILABLE" {
+				t.Fatalf("expected unavailable, got %v", err)
+			}
+			if calls != 1 {
+				t.Fatalf("mutating RPC %s retried %d times", method, calls)
+			}
+		})
 	}
 }
 
@@ -71,53 +559,5 @@ func TestWatcherOnlyAcceptsFullyDownloadedFiles(t *testing.T) {
 	}
 }
 
-func TestAddSelectsOnlyRequestedVideoThenStartsTorrent(t *testing.T) {
-	client := NewClient(Options{BaseURL: "http://transmission.invalid", TimeoutMs: 1000})
-	var methods []string
-	client.http.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		var rpc struct {
-			Method    string
-			Arguments Object
-		}
-		if err := json.NewDecoder(req.Body).Decode(&rpc); err != nil {
-			t.Fatal(err)
-		}
-		methods = append(methods, rpc.Method)
-		arguments := Object{}
-		switch rpc.Method {
-		case "torrent-add":
-			if rpc.Arguments["paused"] != true || rpc.Arguments["download_dir"] != "/downloads/Film (2016)" {
-				t.Errorf("unexpected add arguments: %v", rpc.Arguments)
-			}
-			arguments = Object{"torrent_added": Object{"hash_string": "hash"}}
-		case "torrent-get":
-			arguments = Object{"torrents": []any{Object{"files": []any{
-				Object{"name": "readme.txt", "length": 1}, Object{"name": "bundle/movie.mkv", "length": 8},
-			}}}}
-		case "torrent-set":
-			files, ok := rpc.Arguments["files_unwanted"].([]any)
-			if !ok || len(files) != 1 || files[0] != float64(0) {
-				t.Errorf("wrong unwanted files %v", rpc.Arguments)
-			}
-		case "torrent-rename-path":
-			if rpc.Arguments["name"] != "Film (2016).mkv" || rpc.Arguments["path"] != "bundle/movie.mkv" {
-				t.Errorf("unexpected rename %v", rpc.Arguments)
-			}
-		case "torrent-start":
-		default:
-			t.Errorf("unexpected method %s", rpc.Method)
-		}
-		body, err := json.Marshal(Object{"result": "success", "arguments": arguments})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(string(body)))}, nil
-	})
-	value, err := client.Add(context.Background(), "/downloads", AddInput{OriginalTitle: "Film", ReleaseYear: 2016, SelectedIndex: 1, Metainfo: "fixture"})
-	if err != nil || value["hash"] != "hash" {
-		t.Fatalf("add result: %v, %v", value, err)
-	}
-	if got := strings.Join(methods, ","); got != "torrent-add,torrent-get,torrent-set,torrent-rename-path,torrent-start" {
-		t.Fatalf("RPC order: %s", got)
-	}
-}
+// Keep the timeout helper imported in case race tests adjust deadlines.
+var _ = time.Second
