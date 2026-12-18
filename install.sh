@@ -1,440 +1,394 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-# Native Debian/Ubuntu installation from a trusted ReelShelf checkout.
 SOURCE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-CONFIG=/etc/reelshelf
-INSTALL=/opt/reelshelf
-SERVICE=reelshelf.service
-ACCOUNT=reelshelf
+# shellcheck source=scripts/linux-common.sh
+. "$SOURCE/scripts/linux-common.sh"
 
-say() { printf '%s\n' "$*" >&2; }
-die() { say "Ошибка: $*"; exit 1; }
-ask() {
-    local answer
-    read -r -p "$1 [$2]: " answer || die 'Ввод прерван.'
-    printf '%s' "${answer:-$2}"
-}
-confirm() {
-    local answer
-    read -r -p "$1 [y/N]: " answer || die 'Ввод прерван.'
-    [[ $answer == [yY] || $answer == [yY][eE][sS] || $answer == [дД] || $answer == [дД][аА] ]]
-}
-secret() {
-    local answer
-    read -r -s -p "$1: " answer || die 'Ввод прерван.'
-    say ''
-    printf '%s' "$answer"
-}
-
-[[ ${1:-} != --help ]] || { say 'Запуск: sudo bash install.sh (установка, обновление или проверка установки)'; exit 0; }
-[[ $# == 0 ]] || die 'Неизвестный аргумент. Используйте --help.'
-[[ $(uname -s) == Linux ]] || die 'Запустите скрипт внутри Linux-контейнера.'
-[[ $EUID == 0 ]] || die 'Запустите sudo bash install.sh.'
-[[ -t 0 ]] || die 'Требуется интерактивный терминал.'
-[[ $(ps -p 1 -o comm=) == systemd ]] || die 'Требуется systemd как PID 1.'
-[[ -f $SOURCE/apps/server-go/go.mod && -f $SOURCE/pnpm-lock.yaml ]] || die 'Запустите из полного клона репозитория.'
-# shellcheck source=/dev/null
-. /etc/os-release
-[[ ${ID:-} == debian || ${ID:-} == ubuntu ]] || die 'Поддерживаются Debian и Ubuntu.'
-case $(uname -m) in
-    x86_64) go_arch=amd64; node_arch=x64 ;;
-    aarch64) go_arch=arm64; node_arch=arm64 ;;
-    *) die 'Поддерживаются Linux amd64 и arm64.' ;;
-esac
-
-# Serialize different invocations, including repair and upgrade.
-exec 9>/run/lock/reelshelf-install.lock
-flock -n 9 || die 'Другой установщик уже запущен.'
+if [[ ${1:-} == --help ]]; then
+    echo 'Запуск: bash install.sh [install|update|repair|dependencies|repository|account|paths|transmission|config|diagnose|backup]'
+    exit 0
+fi
+[[ $# -le 1 ]] || { die 'Неизвестный аргумент.'; exit 1; }
+require_linux
+[[ -t 0 ]] || { die 'Требуется интерактивный терминал.'; exit 1; }
+lock_installation
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-trap 'say "Установка прервана (строка $LINENO). Проверьте журнал и предыдущую копию базы, если она была создана."' ERR
 
-say 'ReelShelf — нативная установка Linux'
-mode=install
-if [[ -f $CONFIG/installation ]]; then
-    mode=$(ask 'Режим: update (обновить), repair (проверить права и запуск)' update)
-    [[ $mode == update || $mode == repair ]] || die 'Неизвестный режим.'
-elif [[ -e $CONFIG/reelshelf.env || -e $INSTALL/current ]]; then
-    die 'Обнаружена неполная установка. Проверьте конфигурацию и ссылку current перед повторным запуском.'
-fi
+show_mapping() {
+    say 'Сопоставление UID/GID контейнера:'
+    cat /proc/self/uid_map /proc/self/gid_map >&2
+    if id "$ACCOUNT" >/dev/null 2>&1 && getent group "$ACCOUNT" >/dev/null; then
+        local uid gid host_uid host_gid
+        uid=$(id -u "$ACCOUNT"); gid=$(getent group "$ACCOUNT" | cut -d: -f3)
+        host_uid=$(awk -v id="$uid" '$1<=id && id<$1+$3 { print $2+id-$1; exit }' /proc/self/uid_map)
+        host_gid=$(awk -v id="$gid" '$1<=id && id<$1+$3 { print $2+id-$1; exit }' /proc/self/gid_map)
+        say "reelshelf: UID=$uid GID=$gid; на хосте: UID=${host_uid:-не сопоставлен} GID=${host_gid:-не сопоставлен}"
+    fi
+}
 
-missing=()
-for package in ca-certificates curl python3 sqlite3 build-essential; do
-    dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -qx 'install ok installed' || missing+=("$package")
-done
-if ((${#missing[@]})); then
-    say "Требуются пакеты: ${missing[*]}"
-    confirm 'Установить через apt?' || die 'Установите пакеты и запустите скрипт снова.'
-    apt-get update
-    apt-get install -y --no-install-recommends "${missing[@]}"
-fi
+account_action() {
+    if ! getent group "$ACCOUNT" >/dev/null; then
+        confirm "Создать системную группу $ACCOUNT?" || return 1
+        groupadd --system "$ACCOUNT"
+    fi
+    if ! id "$ACCOUNT" >/dev/null 2>&1; then
+        confirm "Создать системного пользователя $ACCOUNT?" || return 1
+        useradd --system --gid "$ACCOUNT" --home-dir "$INSTALL" --no-create-home --shell /usr/sbin/nologin "$ACCOUNT"
+    fi
+    [[ $(id -u "$ACCOUNT") != 0 && $(getent group "$ACCOUNT" | cut -d: -f3) != 0 ]] || { die 'Системный пользователь и группа не могут иметь UID/GID 0.'; return 1; }
+    if ! id -nG "$ACCOUNT" | tr ' ' '\n' | grep -Fxq "$ACCOUNT"; then
+        confirm "Добавить пользователя в группу $ACCOUNT?" || return 1
+        usermod -aG "$ACCOUNT" "$ACCOUNT"
+    fi
+    id "$ACCOUNT"
+    show_mapping
+}
 
-# Select a canonical, dedicated directory. Refuse filesystem root and system trees.
-path_input() {
-    local path
-    path=$(ask "$1" "$2")
-    validate_path "$path"
+repository_action() {
+    apt_missing git ca-certificates
+    git -c safe.directory="$SOURCE" -C "$SOURCE" status --short --branch
+    if [[ -n $(git -c safe.directory="$SOURCE" -C "$SOURCE" status --porcelain) ]]; then
+        say 'Обнаружены локальные изменения. Сохраните их перед git pull.'
+        return 1
+    fi
+    if confirm 'Получить обновления текущей ветки (git pull --ff-only)?'; then
+        git -c safe.directory="$SOURCE" -C "$SOURCE" pull --ff-only
+        say 'Исходники обновлены. Запустите мастер повторно, чтобы загрузить его новую версию.'
+    fi
 }
 
 validate_path() {
     local path=$1
-    [[ $path == /* && $path != *$'\n'* && $path != *$'\r'* && $path != *$'\t'* ]] || die 'Нужен абсолютный путь без управляющих символов.'
+    [[ $path == /* && $path != *$'\n'* && $path != *$'\r'* && $path != *$'\t'* ]] || { die 'Укажите абсолютный путь без управляющих символов.'; return 1; }
     path=$(realpath -m -- "$path")
-    case $path in
-        /|/etc|/etc/*|/usr|/usr/*|/bin|/bin/*|/sbin|/sbin/*|/lib*|/proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/run|/run/*|/root|/home|/var|/var/lib|/mnt|/media|/opt|/opt/reelshelf|/opt/reelshelf/*)
-            die "Выберите отдельный каталог данных: $path" ;;
+    case $path in /|/etc|/etc/*|/usr|/usr/*|/bin|/bin/*|/sbin|/sbin/*|/lib*|/proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/run|/run/*|/root|/home|/var|/var/lib|/mnt|/media|/opt|/opt/reelshelf|/opt/reelshelf/*|/opt/reelshelf-tools|/opt/reelshelf-tools/*)
+        die "Выберите отдельный каталог данных: $path"; return 1 ;;
     esac
     printf '%s' "$path"
 }
-
+path_input() { local path; path=$(ask "$1" "$2") && validate_path "$path"; }
+show_storage() {
+    say 'Доступные файловые системы:'
+    findmnt -rn -o TARGET,FSTYPE,SOURCE | awk '$1=="/" || $1 !~ /^\/(proc|sys|dev|run)(\/|$)/' >&2
+    say 'Каталоги под /mnt, /media, /srv (до двух уровней):'
+    for directory in /mnt /media /srv; do
+        if [[ -d $directory ]]; then
+            find "$directory" -mindepth 1 -maxdepth 2 -type d -print >&2 || say "Не удалось прочитать все каталоги внутри $directory."
+        fi
+    done
+}
 mount_for() {
-    local path=$1 probe=$1 mount expected
+    local path=$1 saved=${2:-} probe=$1 mount default_mount=none expected
     while [[ ! -e $probe ]]; do probe=$(dirname -- "$probe"); done
-    mount=$(findmnt -n -o TARGET --target "$probe") || die "Не удалось определить файловую систему: $probe"
-    say "$path — текущая точка монтирования: $mount ($(findmnt -n -o FSTYPE --target "$probe"))"
-    local default_mount=none
-    if [[ $mount != / ]]; then default_mount=$mount; fi
-    expected=$(ask 'Обязательная точка монтирования ("none" для локального каталога)' "$default_mount")
+    mount=$(findmnt --json -o TARGET --target "$probe" | python3 -c 'import json,sys; print(json.load(sys.stdin)["filesystems"][0]["target"])')
+    say "$path — ${mount} ($(findmnt -n -o FSTYPE --target "$probe"))"
+    [[ $mount == / ]] || default_mount=$mount
+    [[ -z $saved || $saved == none ]] || default_mount=$saved
+    if [[ $path == /mnt/* || $path == /media/* ]]; then
+        if [[ $mount == / ]]; then say 'Внимание: путь находится на корневой ФС. Если ожидается том Proxmox, укажите его фактическую точку монтирования.'; fi
+    fi
+    expected=$(ask 'Обязательная точка монтирования (none — локальный каталог)' "$default_mount")
     if [[ $expected != none ]]; then
-        [[ $expected == /* ]] || die 'Точка монтирования должна быть абсолютной.'
+        [[ $expected == /* ]] || { die 'Точка монтирования должна быть абсолютной.'; return 1; }
         expected=$(realpath -m -- "$expected")
-        mountpoint -q -- "$expected" || die "Точка $expected не смонтирована. Смонтируйте её на хосте или в контейнере и повторите запуск."
-        [[ $path == "$expected" || $path == "$expected/"* ]] || die "Каталог должен находиться внутри $expected."
+        check_required_mount "$expected" "$path" || return 1
     fi
     printf '%s' "$expected"
 }
-
-check_mount() {
-    if [[ $1 != none ]]; then
-        mountpoint -q -- "$1" || die "Не смонтирована обязательная точка $1. Исправьте монтирование и повторите запуск."
-        [[ $2 == "$1" || $2 == "$1/"* ]] || die "Каталог $2 больше не находится внутри $1."
+permission_hint() {
+    local dir=$1 host_gid
+    namei -l -- "$dir" >&2 || true
+    show_mapping
+    if ! getent group "$ACCOUNT" >/dev/null; then return 0; fi
+    host_gid=$(awk -v id="$(getent group "$ACCOUNT" | cut -d: -f3)" '$1<=id && id<$1+$3 { print $2+id-$1; exit }' /proc/self/gid_map)
+    if [[ -n $host_gid ]]; then
+        say "Если это bind-mount, на хосте Proxmox найдите исходный каталог (pct config <CTID>) и назначьте GID $host_gid / права g+rwx и setgid."
+        say "Пример на хосте: chgrp $host_gid <путь-на-хосте>; chmod g+rwx,g+s <путь-на-хосте>"
     fi
 }
-
-if [[ $mode == install ]]; then
-    db_dir=$(path_input 'Каталог SQLite (локальный диск)' /var/lib/reelshelf)
-    backup_dir=$(path_input 'Каталог резервных копий' /var/lib/reelshelf/backups)
-    media_dir=$(path_input 'Каталог медиатеки' /srv/reelshelf/media)
-    download_dir=$(path_input 'Каталог загрузок Transmission' /srv/reelshelf/downloads)
-    db_mount=$(mount_for "$db_dir")
-    backup_mount=$(mount_for "$backup_dir")
-    media_mount=$(mount_for "$media_dir")
-    download_mount=$(mount_for "$download_dir")
-    port=$(ask 'HTTP-порт' 3000)
-    [[ $port =~ ^[0-9]{1,5}$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 )) || die 'Порт должен быть от 1 до 65535.'
-    port=$((10#$port))
-    host=$(ask 'Адрес HTTP (0.0.0.0 для доступа из сети)' 0.0.0.0)
-    [[ $host == 0.0.0.0 || $host == 127.0.0.1 ]] || die 'Выберите 0.0.0.0 или 127.0.0.1.'
-    secure=false
-    if confirm 'Использовать HTTPS через reverse proxy (secure cookies)?'; then secure=true; fi
-else
-    mapfile -t state < "$CONFIG/installation"
-    [[ ${#state[@]} == 10 && -f $CONFIG/reelshelf.env && -x $INSTALL/current/reelshelf ]] || die 'Установка неполная. Проверьте /etc/reelshelf и /opt/reelshelf/current.'
-    db_dir=${state[0]}; backup_dir=${state[1]}; media_dir=${state[2]}; download_dir=${state[3]}
-    db_mount=${state[4]}; backup_mount=${state[5]}; media_mount=${state[6]}; download_mount=${state[7]}
-    port=${state[8]}; host=${state[9]}
-    # The EnvironmentFile is the authoritative runtime configuration.
-    mapfile -t runtime < <(python3 - "$CONFIG/reelshelf.env" <<'PY'
-import shlex, sys
-config = {}
-for line in open(sys.argv[1]):
-    if line.strip() and not line.lstrip().startswith(("#", ";")):
-        key, value = line.strip().split("=", 1)
-        config[key] = " ".join(shlex.split(value))
-print(config.get("DATABASE_PATH", ""))
-print(config.get("PORT", "3000"))
-print(config.get("HOST", "127.0.0.1"))
-PY
-)
-    [[ ${#runtime[@]} == 3 && ${runtime[0]} == "$db_dir/reelshelf.sqlite" ]] || die 'DATABASE_PATH не соответствует установленному каталогу SQLite. Проверьте конфигурацию.'
-    port=${runtime[1]}; host=${runtime[2]}
-    [[ $port =~ ^[0-9]{1,5}$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 )) || die 'Некорректный PORT в конфигурации.'
-    [[ $host == 0.0.0.0 || $host == 127.0.0.1 ]] || die 'Некорректный HOST в конфигурации.'
-fi
-
-database=$db_dir/reelshelf.sqlite
-# Use the actual library settings on update, even after edits in the web UI.
-if [[ -f $database ]]; then
-    if [[ $(sqlite3 -readonly "$database" "SELECT count(*) FROM sqlite_master WHERE name='app_settings' AND type='table';") == 1 ]]; then
-        current_media=$(sqlite3 -readonly "$database" 'SELECT coalesce(media_path, "") FROM app_settings WHERE id=1;')
-        current_download=$(sqlite3 -readonly "$database" 'SELECT coalesce(downloads_path, "") FROM app_settings WHERE id=1;')
-        if [[ -n $current_media && $current_media != "$media_dir" ]]; then
-            media_dir=$(validate_path "$current_media")
-            media_mount=$(mount_for "$media_dir")
-        fi
-        if [[ -n $current_download && $current_download != "$download_dir" ]]; then
-            download_dir=$(validate_path "$current_download")
-            download_mount=$(mount_for "$download_dir")
-        fi
-    fi
-fi
-
-# Separate media/archive from download and database trees. Backups may be inside the DB directory.
-for left in "$media_dir" "$download_dir"; do
-    [[ $left != "$db_dir" && $left != "$db_dir/"* && $db_dir != "$left/"* && $left != "$backup_dir" && $left != "$backup_dir/"* && $backup_dir != "$left/"* ]] || die 'Медиатека, загрузки и каталоги SQLite/копий не должны пересекаться.'
-done
-[[ $backup_dir != "$db_dir" && $db_dir != "$backup_dir/"* ]] || die 'Каталог копий должен быть отдельным от SQLite.'
-[[ $media_dir != "$download_dir" && $media_dir != "$download_dir/"* && $download_dir != "$media_dir/"* ]] || die 'Медиатека и загрузки должны быть отдельными каталогами.'
-
-for pair in db backup media download; do
-    dir_var=${pair}_dir; mount_var=${pair}_mount
-    check_mount "${!mount_var}" "${!dir_var}"
-done
-probe=$db_dir
-while [[ ! -e $probe ]]; do probe=$(dirname -- "$probe"); done
-case $(findmnt -n -o FSTYPE --target "$probe") in
-    nfs*|cifs|smb*|fuse.sshfs) die 'SQLite необходимо разместить на локальной файловой системе.' ;;
-esac
-say "SQLite: $database; копии: $backup_dir"
-say "Медиатека: $media_dir; загрузки: $download_dir"
-confirm 'Продолжить с этими каталогами?' || exit 0
-
-getent group "$ACCOUNT" >/dev/null || groupadd --system "$ACCOUNT"
-if ! id "$ACCOUNT" >/dev/null 2>&1; then
-    useradd --system --gid "$ACCOUNT" --home-dir "$INSTALL" --no-create-home --shell /usr/sbin/nologin "$ACCOUNT"
-fi
-[[ $(id -u "$ACCOUNT") != 0 ]] || die 'Системный пользователь не должен быть root.'
-[[ $(id -gn "$ACCOUNT") == "$ACCOUNT" ]] || usermod -aG "$ACCOUNT" "$ACCOUNT"
-
+can_write() {
+    runuser -u "$1" -- bash -c 'test -r "$1" && test -w "$1" && test -x "$1" && f=$(mktemp "$1/.reelshelf-write.XXXXXX") && rm -- "$f"' _ "$2"
+}
 prepare_dir() {
     local dir=$1 access=$2
     if [[ ! -d $dir ]]; then
-        confirm "Создать каталог $dir?" || die "Каталог отсутствует: $dir"
+        confirm "Создать каталог $dir?" || return 1
         mkdir -p -- "$dir"
-        chown "$ACCOUNT:$ACCOUNT" -- "$dir"
-        chmod "$access" -- "$dir"
+        chown "$ACCOUNT:$ACCOUNT" -- "$dir" && chmod "$access" -- "$dir" || { permission_hint "$dir"; return 1; }
     fi
-    if ! runuser -u "$ACCOUNT" -- test -r "$dir" || ! runuser -u "$ACCOUNT" -- test -w "$dir" || ! runuser -u "$ACCOUNT" -- test -x "$dir"; then
-        say "Текущие права: $(stat -c '%A %U:%G %n' "$dir")"
+    say "$(stat -c '%A %U:%G (%u:%g) %n' "$dir")"
+    if ! can_write "$ACCOUNT" "$dir"; then
         if [[ $access == 0700 ]]; then
-            confirm "Назначить владельца $ACCOUNT и приватные права 0700 для $dir?" || die "Исправьте доступ к $dir на хосте."
-            chown "$ACCOUNT:$ACCOUNT" -- "$dir"
-            chmod 0700 -- "$dir"
+            confirm "Назначить владельца $ACCOUNT и права 0700?" || { permission_hint "$dir"; return 1; }
+            chown "$ACCOUNT:$ACCOUNT" -- "$dir" && chmod 0700 -- "$dir" || { permission_hint "$dir"; return 1; }
         else
-            confirm "Назначить группу $ACCOUNT, g+rwx и setgid для $dir?" || die "Исправьте доступ к $dir на хосте."
-            chgrp "$ACCOUNT" -- "$dir"
-            chmod g+rwx,g+s -- "$dir"
+            confirm "Назначить группу $ACCOUNT, g+rwx и setgid?" || { permission_hint "$dir"; return 1; }
+            chgrp "$ACCOUNT" -- "$dir" && chmod g+rwx,g+s -- "$dir" || { permission_hint "$dir"; return 1; }
         fi
-    fi
-    if [[ $access == 2770 && ( $(stat -c %G "$dir") != "$ACCOUNT" || ! -g $dir ) ]]; then
+    elif [[ $access == 2770 && ( $(stat -c %G "$dir") != "$ACCOUNT" || ! -g $dir ) ]]; then
         if confirm "Установить общую группу $ACCOUNT и setgid для $dir?"; then
-            chgrp "$ACCOUNT" -- "$dir"
-            chmod g+rwx,g+s -- "$dir"
+            if ! chgrp "$ACCOUNT" -- "$dir" || ! chmod g+rwx,g+s -- "$dir"; then
+                permission_hint "$dir"
+                say 'Фактическая запись доступна; текущие права сохранены.'
+            fi
         fi
     fi
-    runuser -u "$ACCOUNT" -- bash -c 'test -r "$1" && test -w "$1" && test -x "$1" && f=$(mktemp "$1/.reelshelf-write.XXXXXX") && rm -- "$f"' _ "$dir" || die "Запись в $dir невозможна. Проверьте UID/GID и права родительских каталогов (namei -l)."
+    if ! can_write "$ACCOUNT" "$dir"; then permission_hint "$dir"; die "Нет доступа на запись: $dir"; return 1; fi
+    say "OK: $ACCOUNT может читать и записывать $dir"
 }
-prepare_dir "$db_dir" 0700
-prepare_dir "$backup_dir" 0700
-prepare_dir "$media_dir" 2770
-prepare_dir "$download_dir" 2770
-for dir in "$media_dir" "$download_dir"; do
-    inaccessible=$(runuser -u "$ACCOUNT" -- find "$dir" -xdev \( -type d \( ! -readable -o ! -writable -o ! -executable \) -o -type f ! -readable \) -print -quit 2>/dev/null || true)
-    if [[ -n $inaccessible ]]; then say "Обнаружен недоступный объект: $inaccessible"; fi
-    if confirm "Исправить группу и групповые права существующих файлов в $dir рекурсивно (без перехода на другие ФС)?"; then
-        find "$dir" -xdev -type d -exec chgrp "$ACCOUNT" -- {} + -exec chmod g+rwx,g+s -- {} +
-        find "$dir" -xdev -type f -exec chgrp "$ACCOUNT" -- {} + -exec chmod g+rw -- {} +
+read_media_paths() {
+    media_dir=''; download_dir=''
+    if [[ -f $database ]] && [[ $(sqlite3 -readonly "$database" "SELECT count(*) FROM sqlite_master WHERE name='app_settings' AND type='table';") == 1 ]]; then
+        media_dir=$(sqlite3 -readonly "$database" 'SELECT coalesce(media_path, "") FROM app_settings WHERE id=1;')
+        download_dir=$(sqlite3 -readonly "$database" 'SELECT coalesce(downloads_path, "") FROM app_settings WHERE id=1;')
     fi
-done
-for file in "$database" "$database-wal" "$database-shm"; do
-    if [[ -e $file ]] && ! runuser -u "$ACCOUNT" -- test -w "$file"; then
-        confirm "Передать файл $file пользователю $ACCOUNT?" || die 'SQLite недоступна на запись.'
-        chown "$ACCOUNT:$ACCOUNT" -- "$file"
-        chmod 600 -- "$file"
+}
+load_saved_paths() {
+    local root
+    root=$(installed_root || true)
+    read_database "${root:-$INSTALL/current}"
+    check_database_mounts
+    read_media_paths
+    local saved_media_mount=none saved_download_mount=none
+    if [[ -f $STATE_FILE ]]; then
+        local state=()
+        mapfile -t state < "$STATE_FILE"
+        if ((${#state[@]} == 10)); then
+            media_dir=${media_dir:-${state[2]}}; download_dir=${download_dir:-${state[3]}}
+            saved_media_mount=${state[6]}; saved_download_mount=${state[7]}
+        fi
     fi
-done
+    media_mount=$(env_get MEDIA_MOUNT "$saved_media_mount"); download_mount=$(env_get DOWNLOADS_MOUNT "$saved_download_mount")
+    media_dir=${media_dir:-/srv/reelshelf/media}; download_dir=${download_dir:-/srv/reelshelf/downloads}
+}
 
-# Optional local Transmission installation; existing installations are preserved.
-if [[ $mode == install ]]; then
-    transmission_url=''
-    transmission_user=''
-    transmission_password=''
-    transmission_mode=$(ask 'Transmission: local (настроить новый демон), existing (подключить существующий), skip' existing)
-    case $transmission_mode in
-        local)
-            if dpkg-query -W -f='${Status}' transmission-daemon 2>/dev/null | grep -qx 'install ok installed'; then
-                die 'Transmission уже установлен. Повторите запуск и выберите existing.'
+save_paths() {
+    install -d -m 0750 "$CONFIG"
+    printf '%s\n' "$db_dir" "$backup_dir" "$media_dir" "$download_dir" "$db_mount" "$backup_mount" "$media_mount" "$download_mount" "$port" "$host" > "$work/installation"
+    install -m 0600 "$work/installation" "$STATE_FILE"
+    env_set DATABASE_PATH "$database" MEDIA_MOUNT "$media_mount" DOWNLOADS_MOUNT "$download_mount"
+}
+paths_action() {
+    apt_missing python3 sqlite3 util-linux
+    account_action
+    show_storage
+    load_saved_paths
+    local current_db=$database current_media='' current_download='' probe dir inaccessible
+    local previous_media=$media_dir previous_download=$download_dir
+    if [[ -f $database ]]; then
+        read_media_paths; current_media=$media_dir; current_download=$download_dir
+        media_dir=${media_dir:-$previous_media}; download_dir=${download_dir:-$previous_download}
+        say "Существующая SQLite: $database"
+    else
+        db_dir=$(path_input 'Каталог SQLite (локальный диск)' "$db_dir")
+        database=$db_dir/$(basename -- "$current_db")
+    fi
+    backup_dir=$(path_input 'Каталог резервных копий' "$backup_dir")
+    if [[ -n $current_media ]]; then say "Медиатека из SQLite: $current_media (смена через веб-интерфейс)."; media_dir=$(validate_path "$current_media")
+    else media_dir=$(path_input 'Каталог медиатеки' "$media_dir"); fi
+    if [[ -n $current_download ]]; then say "Загрузки из SQLite: $current_download (смена через веб-интерфейс)."; download_dir=$(validate_path "$current_download")
+    else download_dir=$(path_input 'Каталог загрузок Transmission' "$download_dir"); fi
+    local left right
+    for left in "$media_dir" "$download_dir"; do
+        for right in "$db_dir" "$backup_dir"; do
+            [[ $left != "$right" && $left != "$right/"* && $right != "$left/"* ]] || { die 'Каталоги медиаданных и SQLite/копий пересекаются.'; return 1; }
+        done
+    done
+    [[ $media_dir != "$download_dir" && $media_dir != "$download_dir/"* && $download_dir != "$media_dir/"* ]] || { die 'Медиатека и загрузки должны быть отдельными каталогами.'; return 1; }
+    [[ $backup_dir != "$db_dir" && $db_dir != "$backup_dir/"* ]] || { die 'Выберите отдельный каталог бэкапов.'; return 1; }
+    db_mount=$(mount_for "$db_dir" "$db_mount")
+    backup_mount=$(mount_for "$backup_dir" "$backup_mount")
+    media_mount=$(mount_for "$media_dir" "$media_mount")
+    download_mount=$(mount_for "$download_dir" "$download_mount")
+    probe=$db_dir; while [[ ! -e $probe ]]; do probe=$(dirname -- "$probe"); done
+    case $(findmnt -n -o FSTYPE --target "$probe") in nfs*|cifs|smb*|fuse.sshfs) die 'SQLite должна храниться на локальной файловой системе.'; return 1 ;; esac
+    confirm 'Проверить и подготовить выбранные каталоги?' || return 1
+    prepare_dir "$db_dir" 0700
+    prepare_dir "$backup_dir" 0700
+    prepare_dir "$media_dir" 2770
+    prepare_dir "$download_dir" 2770
+    for dir in "$media_dir" "$download_dir"; do
+        inaccessible=$(runuser -u "$ACCOUNT" -- find "$dir" -xdev \( -type d \( ! -readable -o ! -writable -o ! -executable \) -o -type f ! -readable \) -print -quit 2>/dev/null || true)
+        [[ -z $inaccessible ]] || say "Недоступный объект: $inaccessible"
+        if confirm "Исправить групповые права существующих файлов рекурсивно в $dir?"; then
+            if ! find "$dir" -xdev -type d -exec chgrp "$ACCOUNT" -- {} + -exec chmod g+rwx,g+s -- {} + || ! find "$dir" -xdev -type f -exec chgrp "$ACCOUNT" -- {} + -exec chmod g+rw -- {} +; then
+                permission_hint "$dir"; say 'Не все права удалось изменить.'
             fi
-            confirm 'Установить transmission-daemon и настроить RPC на 127.0.0.1?' || die 'Установка отменена.'
-            transmission_user=$(ask 'Имя пользователя RPC' reelshelf)
-            transmission_password=$(secret 'Пароль RPC (обязательный)')
-            [[ -n $transmission_password ]] || die 'Пароль RPC не может быть пустым.'
-            apt-get update
-            apt-get install -y --no-install-recommends transmission-daemon
-            systemctl stop transmission-daemon.service
-            usermod -aG "$ACCOUNT" debian-transmission
-            install -d -o debian-transmission -g "$ACCOUNT" -m 2770 -- "$download_dir/incomplete"
-            runuser -u debian-transmission -- test -w "$download_dir" || die 'Transmission не может записывать в каталог загрузок.'
-            # Input is passed through stdin to avoid exposing the password in arguments.
-            printf '%s\0%s\0%s' "$transmission_user" "$transmission_password" "$download_dir" | python3 -c '
-import json, pathlib, sys
-user, password, downloads = sys.stdin.buffer.read().decode().split("\0")
-path = pathlib.Path("/etc/transmission-daemon/settings.json")
-settings = json.loads(path.read_text())
-settings.update({"rpc-bind-address": "127.0.0.1", "rpc-whitelist-enabled": True,
-    "rpc-whitelist": "127.0.0.1", "rpc-authentication-required": True,
-    "rpc-username": user, "rpc-password": password, "download-dir": downloads,
-    "incomplete-dir": downloads + "/incomplete", "incomplete-dir-enabled": True, "umask": 2})
-path.write_text(json.dumps(settings, indent=4) + "\n")
-'
-            systemctl enable --now transmission-daemon.service
-            transmission_url=http://127.0.0.1:9091/transmission/rpc
-            ;;
+        fi
+    done
+    local file
+    for file in "$database" "$database-wal" "$database-shm"; do
+        if [[ -e $file ]] && ! runuser -u "$ACCOUNT" -- test -w "$file"; then
+            confirm "Передать файл $file пользователю $ACCOUNT?" || return 1
+            chown "$ACCOUNT:$ACCOUNT" -- "$file" && chmod 600 -- "$file"
+        fi
+    done
+    if [[ $(stat -c %d "$media_dir") == $(stat -c %d "$download_dir") ]]; then say 'Медиатека и загрузки находятся на одной файловой системе.'; else say 'Медиатека и загрузки находятся на разных файловых системах: при импорте потребуется копирование.'; fi
+    save_paths
+    say 'Каталоги проверены и сохранены. Настройки новой базы будут заполнены после миграций.'
+}
+
+configure_action() {
+    apt_missing python3
+    local host port secure language token log_level
+    host=$(ask 'HTTP-адрес' "$(env_get HOST 0.0.0.0)")
+    port=$(ask 'HTTP-порт' "$(env_get PORT 3000)")
+    [[ $host == 127.0.0.1 || $host == 0.0.0.0 ]] || { die 'Выберите 127.0.0.1 или 0.0.0.0.'; return 1; }
+    [[ $port =~ ^[0-9]{1,5}$ ]] && ((10#$port >= 1 && 10#$port <= 65535)) || { die 'Недопустимый порт.'; return 1; }
+    secure=$(ask 'HTTPS через reverse proxy / secure cookies (true/false)' "$(env_get AUTH_SECURE_COOKIES false)")
+    [[ $secure == true || $secure == false ]] || { die 'Выберите true или false.'; return 1; }
+    language=$(ask 'Язык TMDB' "$(env_get TMDB_LANGUAGE ru-RU)")
+    [[ $language =~ ^[a-z]{2}-[A-Z]{2}$ ]] || { die 'Формат языка: ru-RU.'; return 1; }
+    log_level=$(ask 'Уровень логирования (debug/info/warn/error/silent)' "$(env_get LOG_LEVEL info)")
+    case $log_level in debug|info|warn|error|silent) ;; *) die 'Недопустимый уровень логирования.'; return 1 ;; esac
+    env_set HOST "$host" PORT "$((10#$port))" AUTH_SECURE_COOKIES "$secure" TMDB_LANGUAGE "$language" LOG_LEVEL "$log_level"
+    if [[ -z $(env_get TMDB_API_TOKEN) ]]; then
+        token=$(secret 'TMDB API Read Access Token (Enter — пропустить)')
+        [[ -z $token ]] || env_set TMDB_API_TOKEN "$token"
+    elif confirm 'TMDB-токен уже настроен. Заменить его?'; then
+        token=$(secret 'Новый TMDB-токен (Enter — отключить)')
+        env_set TMDB_API_TOKEN "$token"
+    fi
+    say "Конфигурация сохранена: $ENV_FILE (0600)"
+}
+
+restart_after_configuration() {
+    if systemctl is-active --quiet "$SERVICE" && confirm 'Перезапустить ReelShelf, чтобы применить конфигурацию?'; then
+        systemctl restart "$SERVICE"
+        local root; root=$(installed_root)
+        read_database "$root"
+        wait_health live
+    fi
+}
+config_stage() { configure_action; restart_after_configuration; }
+transmission_stage() { transmission_action; restart_after_configuration; }
+
+transmission_action() {
+    apt_missing python3 sqlite3 util-linux
+    account_action
+    load_saved_paths
+    local mode url username password local_account settings candidate rpc_port dropin
+    local default_mode=existing
+    if [[ -z $(env_get TRANSMISSION_URL) ]] && ! systemctl cat transmission-daemon.service >/dev/null 2>&1; then default_mode=local; fi
+    mode=$(ask 'Transmission: local (установить/настроить), existing (подключить), check (проверить), skip (отключить)' "$default_mode")
+    case $mode in
+        check) python3 "$HELPER" rpc "$ENV_FILE"; return ;;
+        skip)
+            if confirm 'Отключить интеграцию ReelShelf с Transmission?'; then env_unset TRANSMISSION_URL TRANSMISSION_USERNAME TRANSMISSION_PASSWORD; fi
+            return ;;
         existing)
-            transmission_url=$(ask 'URL Transmission RPC' http://127.0.0.1:9091/transmission/rpc)
-            [[ $transmission_url == http://* || $transmission_url == https://* ]] || die 'Укажите URL HTTP(S).'
-            transmission_user=$(ask 'Имя пользователя RPC ("none" без авторизации)' reelshelf)
-            if [[ $transmission_user == none ]]; then transmission_user=''; fi
-            transmission_password=$(secret 'Пароль RPC (можно оставить пустым)')
-            local_account=$(ask 'Локальный пользователь Transmission для общей группы ("none" для удалённого)' none)
+            url=$(ask 'URL Transmission RPC' "$(env_get TRANSMISSION_URL http://127.0.0.1:9091/transmission/rpc)")
+            username=$(ask 'Имя пользователя RPC (none — без авторизации)' "$(env_get TRANSMISSION_USERNAME reelshelf)")
+            [[ $username != none ]] || username=''
+            password=$(secret 'Пароль RPC (Enter — сохранить имеющийся)')
+            if [[ -z $password ]]; then password=$(env_get TRANSMISSION_PASSWORD); fi
+            if [[ -z $username ]]; then password=''; fi
+            local_account=$(ask 'Системный пользователь локального демона (none — удалённый)' none)
             if [[ $local_account != none ]]; then
-                id "$local_account" >/dev/null || die "Пользователь $local_account не существует."
+                id "$local_account" >/dev/null || { die 'Пользователь не существует.'; return 1; }
                 usermod -aG "$ACCOUNT" "$local_account"
-                say 'Перезапустите существующий демон Transmission для применения новой группы.'
+                if [[ -d $download_dir ]] && ! can_write "$local_account" "$download_dir"; then permission_hint "$download_dir"; die 'Transmission не может записывать в каталог загрузок.'; return 1; fi
+                if confirm 'Перезапустить локальный transmission-daemon для применения группы?'; then systemctl restart transmission-daemon.service; fi
             fi
             ;;
-        skip) ;;
-        *) die 'Неизвестный режим Transmission.' ;;
-    esac
-    tmdb_token=$(secret 'TMDB API Read Access Token (можно оставить пустым)')
-fi
-
-# Build isolated release; dependency files are copied explicitly, never local data or .env.
-if [[ $mode != repair ]]; then
-    say 'Подготовка инструментов сборки Go и Node.js.'
-    mkdir -p "$work/tools" "$work/source/apps" "$work/source/packages"
-    if ! command -v go >/dev/null || ! go version | grep -Eq 'go1\.(2[5-9]|[3-9][0-9])\.'; then
-        # Select the current stable Go release and its published SHA-256 digest.
-        curl -fsSL 'https://go.dev/dl/?mode=json' -o "$work/go.json"
-        read -r go_file go_sha < <(python3 - "$work/go.json" "$go_arch" <<'PY'
-import json, sys
-releases = json.load(open(sys.argv[1]))
-entry = next(f for r in releases if r['stable'] for f in r['files']
-             if f['os'] == 'linux' and f['arch'] == sys.argv[2] and f['kind'] == 'archive')
-print(entry['filename'], entry['sha256'])
-PY
-)
-        curl -fsSL "https://go.dev/dl/$go_file" -o "$work/$go_file"
-        printf '%s  %s\n' "$go_sha" "$work/$go_file" | sha256sum -c -
-        tar -xzf "$work/$go_file" -C "$work/tools"
-        export PATH="$work/tools/go/bin:$PATH"
-    fi
-    if ! command -v node >/dev/null || ! node --version | grep -Eq '^v24\.'; then
-        curl -fsSL https://nodejs.org/dist/index.json -o "$work/node.json"
-        node_version=$(python3 -c 'import json,sys; print(next(r["version"] for r in json.load(open(sys.argv[1])) if r["version"].startswith("v24.")))' "$work/node.json")
-        node_file=node-$node_version-linux-$node_arch.tar.xz
-        curl -fsSL "https://nodejs.org/dist/$node_version/$node_file" -o "$work/$node_file"
-        curl -fsSL "https://nodejs.org/dist/$node_version/SHASUMS256.txt" -o "$work/node.sha"
-        (cd "$work"; awk -v file="$node_file" '$2 == file { print }' node.sha | sha256sum -c -)
-        tar -xJf "$work/$node_file" -C "$work/tools"
-        export PATH="$work/tools/node-$node_version-linux-$node_arch/bin:$PATH"
-    fi
-    if ! command -v pnpm >/dev/null || [[ $(pnpm --version) != 11.25.0 ]]; then
-        npm install --prefix "$work/tools/pnpm" --no-audit --no-fund pnpm@11.25.0
-        export PATH="$work/tools/pnpm/node_modules/.bin:$PATH"
-    fi
-    cp "$SOURCE"/{package.json,pnpm-lock.yaml,pnpm-workspace.yaml,tsconfig.base.json} "$work/source/"
-    # Copy the exact source trees while omitting prior build outputs/dependencies.
-    tar -C "$SOURCE" --exclude=node_modules --exclude=dist --exclude=.env --exclude=.git -cf - apps/web apps/server-go packages/contracts | tar -C "$work/source" -xf -
-    (cd "$work/source"; pnpm --filter @reelshelf/web... install --frozen-lockfile; pnpm --filter @reelshelf/web... build)
-    mkdir -p "$work/release/apps/web" "$work/release/apps/server-go"
-    CGO_ENABLED=1 go -C "$work/source/apps/server-go" build -trimpath -o "$work/release/reelshelf" ./cmd/reelshelf
-    cp -a "$work/source/apps/web/dist" "$work/release/apps/web/"
-    cp -a "$work/source/apps/server-go/migrations" "$work/release/apps/server-go/"
-fi
-
-install -d -m 0750 -o root -g "$ACCOUNT" "$CONFIG"
-install -d -m 0755 -o root -g root "$INSTALL" "$INSTALL/releases"
-# EnvironmentFile uses systemd double-quoted value syntax, not shell evaluation.
-env_line() {
-    local value=$2
-    [[ $value != *$'\n'* && $value != *$'\r'* ]] || die "Недопустимое значение $1."
-    value=${value//\\/\\\\}; value=${value//\"/\\\"}
-    printf '%s="%s"\n' "$1" "$value"
-}
-if [[ $mode == install ]]; then
-    [[ ! -e $CONFIG/reelshelf.env ]] || die 'Конфигурация существует без installation. Сохраните её и разберитесь с предыдущей установкой.'
-    (
-        umask 077
-        {
-            env_line HOST "$host"
-            env_line PORT "$port"
-            env_line DATABASE_PATH "$database"
-            env_line AUTH_SECURE_COOKIES "$secure"
-            env_line TMDB_API_TOKEN "$tmdb_token"
-            if [[ -n $transmission_url ]]; then
-                env_line TRANSMISSION_URL "$transmission_url"
-                env_line TRANSMISSION_USERNAME "$transmission_user"
-                env_line TRANSMISSION_PASSWORD "$transmission_password"
+        local)
+            [[ -f $STATE_FILE && -d $download_dir ]] || { die 'Сначала выполните настройку каталогов.'; return 1; }
+            check_required_mount "$download_mount" "$download_dir"
+            apt_missing transmission-daemon
+            confirm 'Настроить локальный Transmission? Существующие torrents сохраняются, конфигурация будет скопирована.' || return 1
+            local_account=$(systemctl show transmission-daemon.service -p User --value)
+            local_account=${local_account:-debian-transmission}
+            id "$local_account" >/dev/null || { die 'Не удалось определить пользователя Transmission.'; return 1; }
+            usermod -aG "$ACCOUNT" "$local_account"
+            can_write "$local_account" "$download_dir" || { permission_hint "$download_dir"; die 'Transmission не может записывать в каталог загрузок.'; return 1; }
+            if [[ ! -d $download_dir/incomplete ]]; then install -d -o "$local_account" -g "$ACCOUNT" -m 2770 "$download_dir/incomplete"; fi
+            can_write "$local_account" "$download_dir/incomplete" || { permission_hint "$download_dir/incomplete"; return 1; }
+            settings=''
+            for candidate in /etc/transmission-daemon/settings.json /var/lib/transmission-daemon/.config/transmission-daemon/settings.json /var/lib/transmission-daemon/info/settings.json; do
+                if [[ -f $candidate ]]; then
+                    say "Найден конфигурационный файл: $candidate -> $(readlink -f "$candidate")"
+                    [[ -n $settings ]] || settings=$candidate
+                fi
+            done
+            [[ -n $settings ]] || settings=/etc/transmission-daemon/settings.json
+            settings=$(ask 'Активный settings.json (проверьте systemctl cat transmission-daemon)' "$settings")
+            [[ -f $settings && $settings == /* ]] || { die 'Файл конфигурации не найден.'; return 1; }
+            settings=$(readlink -f "$settings")
+            rpc_port=$(ask 'RPC-порт Transmission' 9091)
+            [[ $rpc_port =~ ^[0-9]{1,5}$ ]] && ((10#$rpc_port >= 1 && 10#$rpc_port <= 65535)) || { die 'Недопустимый порт RPC.'; return 1; }
+            rpc_port=$((10#$rpc_port))
+            username=$(ask 'Имя пользователя RPC' reelshelf)
+            password=$(secret 'Новый пароль RPC')
+            [[ -n $password ]] || { die 'Пароль RPC не может быть пустым.'; return 1; }
+            systemctl stop transmission-daemon.service
+            install -d -m 0700 "$CONFIG/transmission-backups"
+            install -m 0600 "$settings" "$CONFIG/transmission-backups/settings-$(date -u +%Y%m%dT%H%M%SZ)-$$.json"
+            if ! printf '%s\0' "$username" "$password" "$download_dir" "$rpc_port" | python3 -c '
+import json, pathlib, sys
+user, password, downloads, port, _ = sys.stdin.buffer.read().decode().split("\0")
+path = pathlib.Path(sys.argv[1])
+settings = json.loads(path.read_text())
+updates = {"rpc-enabled": True, "rpc-port": int(port), "rpc-url": "/transmission/", "rpc-bind-address": "127.0.0.1", "rpc-whitelist-enabled": True, "rpc-whitelist": "127.0.0.1", "rpc-authentication-required": True, "rpc-username": user, "rpc-password": password, "download-dir": downloads, "incomplete-dir": downloads+"/incomplete", "incomplete-dir-enabled": True, "umask": 2}
+modern = "rpc_bind_address" in settings or "download_dir" in settings
+settings.update({(key.replace("-", "_") if modern else key): value for key, value in updates.items()})
+path.write_text(json.dumps(settings, indent=4)+"\n")
+' "$settings"; then
+                systemctl start transmission-daemon.service || true
+                die 'Не удалось обновить настройки Transmission.'; return 1
             fi
-        } > "$work/reelshelf.env"
-    )
-fi
-
-# Stop only after a successful build, and take a verified consistent backup before migration.
-if [[ $mode == repair ]]; then
-    release=$(readlink -f "$INSTALL/current")
-else
-    release=$(mktemp -d "$INSTALL/releases/release-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX")
-    cp -a "$work/release/." "$release/"
-    chown -R root:root "$release"
-    chmod 0755 "$release"
-fi
-old_release=$(readlink -f "$INSTALL/current" 2>/dev/null || true)
-run_cli() {
-    runuser -u "$ACCOUNT" -- env REELSHELF_ROOT="$release" DATABASE_PATH="$database" "$@"
-}
-if systemctl is-active --quiet "$SERVICE"; then systemctl stop "$SERVICE"; fi
-if [[ $mode != repair && -f $database ]]; then
-    backup=$backup_dir/reelshelf-$(date -u +%Y%m%dT%H%M%SZ)-$(basename "$release").sqlite
-    if ! run_cli BACKUP_PATH="$backup" "$release/reelshelf" backup; then
-        [[ -n $old_release ]] && systemctl start "$SERVICE"
-        die 'Не удалось создать резервную копию. Обновление отменено.'
-    fi
-fi
-if ! run_cli "$release/reelshelf" migrate; then
-    if [[ -n $old_release && -x $old_release/reelshelf ]]; then systemctl start "$SERVICE" || true; fi
-    die 'Миграции завершились ошибкой. Проверьте журнал и резервную копию.'
-fi
-# Only initialize paths that are unset; preserve prior settings and library history.
-runuser -u "$ACCOUNT" -- python3 - "$database" "$media_dir" "$download_dir" <<'PY'
-import sqlite3, sys
-with sqlite3.connect(sys.argv[1]) as db:
-    db.execute("""UPDATE app_settings SET media_path=coalesce(media_path, ?),
-        downloads_path=coalesce(downloads_path, ?), revision=revision+1
-        WHERE id=1 AND (media_path IS NULL OR downloads_path IS NULL)""", sys.argv[2:])
+            dropin=/etc/systemd/system/transmission-daemon.service.d/reelshelf-mount.conf
+            if [[ $download_mount != none && -n $download_mount ]]; then
+                install -d -m 0755 "$(dirname "$dropin")"
+                {
+                    printf '[Unit]\nStartLimitIntervalSec=0\nRequiresMountsFor=%s\n' "$(unit_path "$download_dir")"
+                    printf '\n[Service]\nExecStartPre=/usr/bin/mountpoint -q -- %s\nRestart=on-failure\nRestartSec=3\n' "$(unit_path "$download_mount")"
+                } > "$dropin"
+            elif [[ -f $dropin ]]; then
+                rm -- "$dropin"
+            fi
+            systemctl daemon-reload
+            systemctl enable --now transmission-daemon.service
+            url=http://127.0.0.1:$rpc_port/transmission/rpc
+            ;;
+        *) die 'Неизвестный режим Transmission.'; return 1 ;;
+    esac
+    python3 - "$url" <<'PY'
+import sys, urllib.parse
+url = urllib.parse.urlsplit(sys.argv[1])
+if url.scheme not in ('http', 'https') or not url.hostname or url.username is not None:
+    raise SystemExit('Некорректный URL RPC.')
 PY
-
-# Unit arguments use quoted systemd syntax, with literal percent escaping.
-unit_path() {
-    local value=$1
-    value=${value//\\/\\\\}; value=${value//\"/\\\"}; value=${value//%/%%}
-    printf '"%s"' "$value"
+    env_set TRANSMISSION_URL "$url" TRANSMISSION_USERNAME "$username" TRANSMISSION_PASSWORD "$password"
+    if ! python3 "$HELPER" rpc "$ENV_FILE"; then say 'Проверьте RPC URL, имя и пароль. Конфигурация сохранена, можно повторить этап.'; return 1; fi
 }
-{
-    cat <<UNIT
+
+write_service() {
+    local root=$1 unit=/etc/systemd/system/$SERVICE mount
+    load_saved_paths
+    {
+        cat <<UNIT
 [Unit]
 Description=ReelShelf media library
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=0
 RequiresMountsFor=$(unit_path "$db_dir") $(unit_path "$backup_dir") $(unit_path "$media_dir") $(unit_path "$download_dir")
-UNIT
-    cat <<UNIT
 
 [Service]
 Type=simple
 User=$ACCOUNT
 Group=$ACCOUNT
-WorkingDirectory=$INSTALL/current
-Environment=REELSHELF_ROOT=$INSTALL/current
-EnvironmentFile=$CONFIG/reelshelf.env
+WorkingDirectory=$root
+Environment=REELSHELF_ROOT=$root
+EnvironmentFile=$ENV_FILE
 UNIT
-    for mount in "$db_mount" "$backup_mount" "$media_mount" "$download_mount"; do
-        if [[ $mount != none ]]; then printf 'ExecStartPre=/usr/bin/mountpoint -q -- %s\n' "$(unit_path "$mount")"; fi
-    done
-    cat <<UNIT
-ExecStart=$INSTALL/current/reelshelf serve
+        for mount in "$db_mount" "$backup_mount" "$media_mount" "$download_mount"; do
+            if [[ -n $mount && $mount != none ]]; then printf 'ExecStartPre=/usr/bin/mountpoint -q -- %s\n' "$(unit_path "$mount")"; fi
+        done
+        cat <<UNIT
+ExecStart=$root/reelshelf serve
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=130
@@ -444,58 +398,166 @@ NoNewPrivileges=true
 [Install]
 WantedBy=multi-user.target
 UNIT
-} > "$work/reelshelf.service"
-if [[ $mode == install ]]; then install -m 0600 "$work/reelshelf.env" "$CONFIG/reelshelf.env"; fi
-install -m 0644 "$work/reelshelf.service" "/etc/systemd/system/$SERVICE"
-ln -sfn "$release" "$INSTALL/.current-new"
-mv -Tf "$INSTALL/.current-new" "$INSTALL/current"
-printf '%s\n' "$db_dir" "$backup_dir" "$media_dir" "$download_dir" "$db_mount" "$backup_mount" "$media_mount" "$download_mount" "$port" "$host" > "$work/installation"
-install -m 0600 "$work/installation" "$CONFIG/installation"
-systemctl daemon-reload
-systemctl enable --now "$SERVICE"
-for ((i=0; i<30; i++)); do
-    if systemctl is-active --quiet "$SERVICE" && curl -fsS --max-time 2 "http://127.0.0.1:$port/api/health/ready" >/dev/null 2>&1; then
-        say 'ReelShelf запущен: API и медиатека готовы.'
-        # Check the Transmission RPC handshake without exposing credentials.
-        python3 - "$CONFIG/reelshelf.env" <<'PYRPC' || say 'Transmission недоступен. Проверьте URL, учётные данные, сетевой доступ и общую группу.'
-import base64, json, shlex, sys, urllib.error, urllib.request
-config = {}
-for line in open(sys.argv[1]):
-    if line.strip() and not line.lstrip().startswith(("#", ";")):
-        key, value = line.strip().split("=", 1)
-        config[key] = " ".join(shlex.split(value))
-url = config.get("TRANSMISSION_URL")
-if not url:
-    print("Transmission не настроен.")
-    sys.exit(0)
-headers = {"Content-Type": "application/json"}
-if config.get("TRANSMISSION_USERNAME") or config.get("TRANSMISSION_PASSWORD"):
-    credentials = config.get("TRANSMISSION_USERNAME", "") + ":" + config.get("TRANSMISSION_PASSWORD", "")
-    headers["Authorization"] = "Basic " + base64.b64encode(credentials.encode()).decode()
-body = b'{"method":"session-get"}'
-try:
-    for _ in range(2):
-        try:
-            request = urllib.request.Request(url, data=body, headers=headers)
-            with urllib.request.urlopen(request, timeout=5) as response:
-                if json.load(response).get("result") != "success":
-                    raise RuntimeError("RPC failed")
-            print("Transmission RPC доступен.")
-            break
-        except urllib.error.HTTPError as error:
-            if error.code != 409 or not error.headers.get("X-Transmission-Session-Id"):
-                raise
-            headers["X-Transmission-Session-Id"] = error.headers["X-Transmission-Session-Id"]
-    else:
-        sys.exit(1)
-except Exception:
-    sys.exit(1)
-PYRPC
-        say "Откройте http://<IP-контейнера>:$port (или используйте reverse proxy)."
-        say "Служба: systemctl status $SERVICE; журнал: journalctl -u $SERVICE -n 100"
-        exit 0
+    } > "$work/reelshelf.service"
+    if [[ -f $unit ]] && ! cmp -s "$unit" "$work/reelshelf.service"; then
+        confirm 'Обновить существующий systemd unit ReelShelf (с сохранением копии)?' || return 1
+        install -m 0644 "$unit" "$CONFIG/reelshelf.service.previous"
     fi
-    sleep 1
+    install -m 0644 "$work/reelshelf.service" "$unit"
+    systemctl daemon-reload
+}
+initialize_paths() {
+    load_saved_paths
+    runuser -u "$ACCOUNT" -- python3 - "$database" "$media_dir" "$download_dir" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("""UPDATE app_settings SET media_path=coalesce(media_path, ?),
+        downloads_path=coalesce(downloads_path, ?), revision=revision+1
+        WHERE id=1 AND (media_path IS NULL OR downloads_path IS NULL)""", sys.argv[2:])
+PY
+}
+start_service() {
+    local root
+    root=$(installed_root) || { die 'Приложение ещё не установлено.'; return 1; }
+    read_database "$root"
+    systemctl enable --now "$SERVICE"
+    if ! wait_health live; then die 'Служба не прошла проверку API. Проверьте журнал.'; return 1; fi
+    if ! python3 - "$port" <<'PY'
+import sys, urllib.request
+try:
+    with urllib.request.urlopen(f'http://127.0.0.1:{sys.argv[1]}/api/health/ready', timeout=3) as r:
+        print(r.read().decode())
+except OSError:
+    sys.exit(1)
+PY
+    then say 'API доступен, readiness ещё не готова. Проверьте настройки и монтирование.'; fi
+    python3 "$HELPER" rpc "$ENV_FILE" || say 'Transmission недоступен. Повторите этап настройки RPC.'
+    say "ReelShelf: http://<IP-контейнера>:$port"
+}
+
+full_action() {
+    ensure_build_tools
+    account_action
+    paths_action
+    configure_action
+    if confirm 'Настроить Transmission сейчас?'; then transmission_action; fi
+    if confirm 'Собрать и развернуть ReelShelf?'; then
+        local root
+        root=$(installed_root || true)
+        root=${root:-$INSTALL/current}
+        local release_dir; release_dir=$(mktemp -d "$work/release.XXXXXX")
+        build_release "$release_dir"
+        write_service "$root"
+        deploy_release "$release_dir"
+        initialize_paths
+        start_service
+    fi
+}
+repair_action() {
+    paths_action
+    local root; root=$(installed_root) || { say 'Каталоги подготовлены. Для сборки выберите полную установку.'; return 0; }
+    write_service "$root"
+    initialize_paths
+    systemctl restart "$SERVICE"
+    start_service
+}
+backup_action() {
+    apt_missing python3 sqlite3 util-linux
+    local root; root=$(installed_root) || { die 'Приложение ещё не установлено.'; return 1; }
+    read_database "$root"
+    backup_database "$root"
+}
+diagnose_action() {
+    say "Система: $PRETTY_NAME; $(uname -m); PID 1: $(ps -p 1 -o comm=)"
+    set_tool_path
+    local program dir root
+    for program in git python3 sqlite3 cc go node npm pnpm transmission-daemon; do
+        if command -v "$program" >/dev/null; then say "$program: $(command -v "$program")"; else say "$program: отсутствует"; fi
+    done
+    if command -v go >/dev/null; then go version || true; fi
+    if command -v node >/dev/null; then node --version || true; fi
+    if command -v git >/dev/null; then git --version || true; fi
+    if command -v sqlite3 >/dev/null; then sqlite3 --version || true; fi
+    if command -v npm >/dev/null; then npm --version || true; fi
+    if command -v pnpm >/dev/null; then pnpm --version || true; fi
+    show_mapping
+    show_storage
+    root=$(installed_root || true); say "Установка: ${root:-отсутствует}"
+    if [[ -f $ENV_FILE ]] && command -v python3 >/dev/null && command -v sqlite3 >/dev/null; then
+        if (load_saved_paths || exit 1; for dir in "$db_dir" "$backup_dir" "$media_dir" "$download_dir"; do
+            if [[ -d $dir ]]; then
+                stat -c '%A %U:%G (%u:%g) %n' "$dir" >&2
+                if id "$ACCOUNT" >/dev/null 2>&1 && can_write "$ACCOUNT" "$dir"; then say '  OK: запись доступна'; else say '  Ошибка доступа'; permission_hint "$dir"; fi
+            else say "Отсутствует: $dir"; fi
+        done
+        local daemon_user
+        daemon_user=$(systemctl show transmission-daemon.service -p User --value 2>/dev/null || true)
+        if [[ -n $daemon_user ]] && id "$daemon_user" >/dev/null 2>&1; then
+            if can_write "$daemon_user" "$download_dir"; then say "OK: $daemon_user может записывать в $download_dir"; else say "Ошибка: $daemon_user не может записывать в $download_dir"; fi
+        fi); then :; else say 'Проверьте конфигурацию и обязательные точки монтирования.'; fi
+        python3 "$HELPER" rpc "$ENV_FILE" || true
+    fi
+    systemctl status "$SERVICE" transmission-daemon.service --no-pager -n 5 || true
+}
+
+update_action() {
+    # Release the installer lock before handing control to the updater.
+    flock -u 9
+    set +e
+    bash "$SOURCE/update.sh"
+    local result=$?
+    set -e
+    flock -n 9 || exit 1
+    return "$result"
+}
+select_action() {
+    case $1 in
+        1|install) action=full_action ;;
+        2|update) action=update_action ;;
+        3|dependencies) action=ensure_build_tools ;;
+        4|repository) action=repository_action ;;
+        5|account) action=account_action ;;
+        6|paths) action=paths_action ;;
+        7|transmission) action=transmission_stage ;;
+        8|config) action=config_stage ;;
+        9|repair) action=repair_action ;;
+        10|diagnose) action=diagnose_action ;;
+        11|backup) action=backup_action ;;
+        0|exit) action=exit ;;
+        *) action='' ;;
+    esac
+}
+if (($#)); then
+    select_action "$1"
+    [[ -n $action ]] || { die 'Неизвестный режим.'; exit 1; }
+    [[ $action != exit ]] || exit 0
+    "$action"
+    exit 0
+fi
+while true; do
+    say ''
+    say 'ReelShelf — нативная установка Linux'
+    say "Текущая установка: $(installed_root || echo отсутствует)"
+    say ' 1. Полная установка / продолжить незавершённую'
+    say ' 2. Обновить приложение'
+    say ' 3. Проверить и установить зависимости'
+    say ' 4. Обновить исходный репозиторий'
+    say ' 5. Пользователь и группа'
+    say ' 6. Каталоги, монтирование и права'
+    say ' 7. Transmission'
+    say ' 8. HTTP, TMDB и конфигурация'
+    say ' 9. Проверить права и перезапустить службу'
+    say '10. Диагностика'
+    say '11. Резервная копия SQLite'
+    say ' 0. Выход'
+    selection=$(ask 'Выберите этап' 0) || exit 0
+    select_action "$selection"
+    [[ $action != exit ]] || exit 0
+    if [[ -z $action ]]; then say 'Неизвестный пункт.'; continue; fi
+    # Capture the result without using the action itself as a conditional.
+    set +e
+    (set -Eeuo pipefail; trap 'say "Этап прерван (строка $LINENO). Исправьте проблему и повторите этап."' ERR; "$action")
+    result=$?
+    set -e
+    if ((result == 0)); then say 'Этап завершён.'; else say "Этап завершился с кодом $result. Другие этапы доступны."; fi
 done
-journalctl -u "$SERVICE" -n 30 --no-pager >&2 || true
-die 'Проверка готовности не прошла. Используйте журнал службы; резервная копия и предыдущий релиз сохранены.'
