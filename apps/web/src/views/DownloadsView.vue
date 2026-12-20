@@ -6,20 +6,13 @@ import type {
   TorrentPreview,
 } from '@reelshelf/contracts';
 import {
-  Download,
-  Ellipsis,
+  File as FileIcon,
+  FileUp,
+  FileVideo2,
   LoaderCircle,
-  Pause,
-  Play,
   Plus,
   RefreshCw,
-  Radio,
   Search,
-  FileUp,
-  File as FileIcon,
-  FileVideo2,
-  Trash2,
-  BadgeCheck,
   Upload,
   WifiOff,
   X,
@@ -34,16 +27,20 @@ import {
   previewTorrent,
   searchDownloadMovie,
 } from '../api/downloads';
+import TorrentDetailsDrawer from '../components/downloads/TorrentDetailsDrawer.vue';
+import TorrentQueue from '../components/downloads/TorrentQueue.vue';
+import { usePolling } from '../composables/usePolling';
+import { formatBytes } from '../lib/downloadFormatting';
+import type { DownloadsConnection, TorrentAction } from '../lib/downloadTypes';
 
 const POLL_INTERVAL_MS = 2000;
-const INFINITE_ETA_SECONDS = 8_640_000;
 
-const connection = ref({
-  freeSpaceBytes: null as number | null,
+const connection = ref<DownloadsConnection>({
+  freeSpaceBytes: null,
   message: '',
-  staleSince: null as string | null,
-  status: null as 'connected' | 'not_configured' | 'unavailable' | null,
-  version: null as string | null,
+  staleSince: null,
+  status: null,
+  version: null,
 });
 const torrents = ref<TorrentDownload[]>([]);
 const errorMessage = ref('');
@@ -72,7 +69,6 @@ const actionMenuHash = ref<string | null>(null);
 const detailsTorrent = ref<TorrentDownload | null>(null);
 const detailsFiles = ref<TorrentFile[]>([]);
 const detailsLoading = ref(false);
-let pollTimer: ReturnType<typeof setInterval> | undefined;
 let feedbackTimer: ReturnType<typeof setTimeout> | undefined;
 
 const connectionLabel = computed(() => {
@@ -108,149 +104,6 @@ const selectedPreviewFile = computed(() => {
     ) ?? null
   );
 });
-
-function formatBytes(bytes: number): string {
-  if (bytes <= 0) {
-    return '0 Б';
-  }
-
-  const units = ['Б', 'КБ', 'МБ', 'ГБ', 'ТБ'];
-  const unitIndex = Math.min(
-    Math.floor(Math.log(bytes) / Math.log(1024)),
-    units.length - 1,
-  );
-  const value = bytes / 1024 ** unitIndex;
-
-  return `${value.toLocaleString('ru-RU', {
-    maximumFractionDigits: unitIndex === 0 ? 0 : 1,
-  })} ${units[unitIndex]}`;
-}
-
-function formatSpeed(bytes: number): string {
-  return `${formatBytes(bytes)}/с`;
-}
-
-function formatEta(seconds: number): string {
-  if (seconds <= 0 || seconds >= INFINITE_ETA_SECONDS) {
-    return '—';
-  }
-
-  const hours = Math.floor(seconds / 3600);
-  const minutes = Math.ceil((seconds % 3600) / 60);
-
-  if (hours > 0) {
-    return `${hours} ч ${minutes} мин`;
-  }
-
-  return `${Math.max(1, minutes)} мин`;
-}
-
-function formatProgress(progress: number): string {
-  if (progress >= 1) {
-    return '100%';
-  }
-
-  const percent = progress * 100;
-  const digits = percent >= 99 && percent < 100 ? 3 : 1;
-
-  return `${percent.toLocaleString('ru-RU', {
-    maximumFractionDigits: digits,
-    minimumFractionDigits: digits,
-  })}%`;
-}
-
-function progressWidth(progress: number): string {
-  return `${Math.min(1, Math.max(0, progress)) * 100}%`;
-}
-
-function formatDate(value: string | null): string {
-  if (!value) {
-    return '—';
-  }
-
-  return new Intl.DateTimeFormat('ru-RU', {
-    dateStyle: 'medium',
-    timeStyle: 'short',
-  }).format(new Date(value));
-}
-
-function formatRetry(at: string): string {
-  return new Intl.DateTimeFormat('ru-RU', {
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-  }).format(new Date(at));
-}
-
-function isStopped(torrent: TorrentDownload): boolean {
-  return torrent.state.toLowerCase().includes('stopped');
-}
-
-function stateLabel(torrent: TorrentDownload): string {
-  if (torrent.importStatus === 'completed') {
-    return 'В библиотеке';
-  }
-
-  if (torrent.importStatus === 'importing') {
-    return 'Добавляется в библиотеку';
-  }
-
-  if (torrent.importStatus === 'ready') {
-    return 'Готов к переносу';
-  }
-
-  if (torrent.importStatus === 'seeding') {
-    return 'Оставлен на раздаче';
-  }
-
-  if (torrent.importStatus === 'seeding_library') {
-    return 'В медиатеке · раздаётся';
-  }
-
-  if (torrent.importStatus === 'orphaned') {
-    return 'Осиротевшая задача';
-  }
-
-  if (torrent.importStatus === 'error') {
-    return 'Ошибка импорта';
-  }
-
-  if (torrent.transmissionError) {
-    return 'Ошибка Transmission';
-  }
-
-  const state = torrent.state.toLowerCase();
-
-  if (state.includes('error') || state.includes('missing')) {
-    return 'Ошибка';
-  }
-
-  if (state.includes('stopped')) {
-    return 'Остановлено';
-  }
-
-  if (torrent.isStalled && torrent.peersSendingToUs === 0) {
-    return torrent.peersConnected === 0 ? 'Нет источников' : 'Нет передачи';
-  }
-
-  if (state.includes('upload')) {
-    return 'Раздаётся';
-  }
-
-  if (state.includes('download')) {
-    return 'Загружается';
-  }
-
-  if (state.includes('checking')) {
-    return 'Проверяется';
-  }
-
-  if (torrent.progress >= 1) {
-    return 'Завершено';
-  }
-
-  return 'В очереди';
-}
 
 async function selectTorrent(event: Event): Promise<void> {
   const input = event.target as HTMLInputElement;
@@ -401,7 +254,14 @@ function closeActionMenu(): void {
   actionMenuHash.value = null;
 }
 
-function showFeedback(text: string, type: 'error' | 'success' = 'success') {
+function toggleActionMenu(hash: string): void {
+  actionMenuHash.value = actionMenuHash.value === hash ? null : hash;
+}
+
+function showFeedback(
+  text: string,
+  type: 'error' | 'success' = 'success',
+): void {
   actionFeedback.value = {
     text,
     type,
@@ -463,20 +323,7 @@ async function refresh(silent: boolean = false): Promise<void> {
 
 async function runAction(
   torrent: TorrentDownload,
-  action:
-    | 'finish'
-    | 'keep-seeding'
-    | 'move-and-seed'
-    | 'delete-download'
-    | 'recover-orphan'
-    | 'delete-orphan'
-    | 'dismiss-missing'
-    | 'reannounce'
-    | 'remove'
-    | 'retry-import'
-    | 'start'
-    | 'stop'
-    | 'verify',
+  action: TorrentAction,
 ): Promise<void> {
   if (
     action === 'delete-orphan' &&
@@ -523,7 +370,7 @@ async function runAction(
   try {
     await changeTorrentState(torrent.hash, action);
     await refresh(true);
-    const messages: Record<typeof action, string> = {
+    const messages: Record<TorrentAction, string> = {
       finish: 'Фильм перенесён в медиатеку',
       'keep-seeding': 'Фильм оставлен на раздаче',
       'move-and-seed': 'Фильм перенесён и продолжает раздаваться',
@@ -563,22 +410,18 @@ async function openDetails(torrent: TorrentDownload): Promise<void> {
   }
 }
 
+const polling = usePolling(() => refresh(true), POLL_INTERVAL_MS);
+
 onMounted(async () => {
   document.addEventListener('click', closeActionMenu);
   document.addEventListener('keydown', handleGlobalKeydown);
   await refresh();
-  pollTimer = setInterval(() => {
-    void refresh(true);
-  }, POLL_INTERVAL_MS);
+  polling.start();
 });
 
 onBeforeUnmount(() => {
   document.removeEventListener('click', closeActionMenu);
   document.removeEventListener('keydown', handleGlobalKeydown);
-
-  if (pollTimer) {
-    clearInterval(pollTimer);
-  }
 
   if (feedbackTimer) {
     clearTimeout(feedbackTimer);
@@ -924,466 +767,27 @@ onBeforeUnmount(() => {
       {{ errorMessage }}
     </p>
 
-    <div class="downloads-queue-heading">
-      <div>
-        <h2>Очередь</h2>
-        <p v-if="!queueError && connection.status === 'connected'">
-          <span class="queue-live-dot" />
-          Данные обновляются каждые две секунды
-        </p>
-      </div>
-      <div
-        v-if="
-          torrents.length || (!queueError && connection.status === 'connected')
-        "
-        class="downloads-queue-summary"
-      >
-        <small v-if="connection.freeSpaceBytes !== null">
-          {{ formatBytes(connection.freeSpaceBytes) }} свободно
-        </small>
-        <span>{{ torrents.length }}</span>
-      </div>
-    </div>
+    <TorrentQueue
+      :action-menu-hash="actionMenuHash"
+      :connection="connection"
+      :connection-label="connectionLabel"
+      :loading="loading"
+      :pending-hash="pendingHash"
+      :queue-error="queueError"
+      :torrents="torrents"
+      @action="runAction"
+      @add="addPanelOpen = true"
+      @open-details="openDetails"
+      @toggle-menu="toggleActionMenu"
+    />
 
-    <p
-      v-if="
-        torrents.length > 0 &&
-        (queueError || connection.status === 'unavailable')
-      "
-      class="form-message form-message--error"
-      role="status"
-    >
-      {{
-        queueError
-          ? `${queueError} Показано последнее полученное состояние.`
-          : connection.message
-      }}
-    </p>
-
-    <div
-      v-if="loading && torrents.length === 0"
-      class="empty-state download-empty"
-    >
-      <LoaderCircle
-        class="is-spinning"
-        :size="30"
-      />
-      <h3>Получаем состояние Transmission</h3>
-    </div>
-
-    <div
-      v-else-if="
-        torrents.length === 0 &&
-        (queueError || connection.status !== 'connected')
-      "
-      class="empty-state download-empty"
-    >
-      <div class="empty-icon">
-        <WifiOff :size="28" />
-      </div>
-      <h3>{{ connectionLabel }}</h3>
-      <p>{{ queueError || connection.message }}</p>
-    </div>
-
-    <div
-      v-else-if="torrents.length === 0"
-      class="empty-state download-empty"
-    >
-      <div class="empty-icon">
-        <Download :size="28" />
-      </div>
-      <h3>Очередь пуста</h3>
-      <p>Новые фильмы появятся здесь после добавления.</p>
-      <button
-        class="secondary-button"
-        type="button"
-        @click="addPanelOpen = true"
-      >
-        <Plus :size="16" />
-        Добавить фильм
-      </button>
-    </div>
-
-    <div
-      v-else
-      aria-label="Очередь загрузок"
-      class="download-queue"
-      role="table"
-    >
-      <div
-        class="download-queue-header"
-        role="row"
-      >
-        <span role="columnheader">Фильм</span>
-        <span role="columnheader">Размер</span>
-        <span role="columnheader">Скорость</span>
-        <span role="columnheader">Источники</span>
-        <span role="columnheader">Осталось</span>
-        <span
-          class="sr-only"
-          role="columnheader"
-        >
-          Действия
-        </span>
-      </div>
-      <div
-        v-for="torrent in torrents"
-        :key="torrent.hash"
-        class="download-queue-row"
-        :class="{
-          'has-open-menu': actionMenuHash === torrent.hash,
-          'is-pending': pendingHash === torrent.hash,
-        }"
-        role="row"
-        tabindex="0"
-        @click="openDetails(torrent)"
-        @keydown.enter="openDetails(torrent)"
-      >
-        <div
-          class="download-queue-movie"
-          role="cell"
-        >
-          <div class="download-queue-title">
-            <strong>{{ torrent.name }}</strong>
-            <span
-              :class="{
-                'is-warning':
-                  torrent.importStatus !== 'ready' &&
-                  torrent.isStalled &&
-                  torrent.peersSendingToUs === 0,
-                'is-error': Boolean(torrent.transmissionError),
-              }"
-            >
-              {{ stateLabel(torrent) }}
-            </span>
-          </div>
-          <div class="download-queue-progress">
-            <div
-              aria-hidden="true"
-              class="download-progress-track"
-            >
-              <span :style="{ width: progressWidth(torrent.progress) }" />
-            </div>
-            <b>{{ formatProgress(torrent.progress) }}</b>
-          </div>
-          <p
-            v-if="torrent.importError"
-            class="download-import-error"
-          >
-            {{ torrent.importError }}
-            <span v-if="torrent.nextImportAttemptAt">
-              Повтор в {{ formatRetry(torrent.nextImportAttemptAt) }}.
-            </span>
-          </p>
-        </div>
-        <div
-          class="download-queue-metric"
-          role="cell"
-          data-label="Размер"
-        >
-          <strong>{{ formatBytes(torrent.downloadedBytes) }}</strong>
-          <span>из {{ formatBytes(torrent.sizeBytes) }}</span>
-        </div>
-        <div
-          class="download-queue-metric"
-          role="cell"
-          data-label="Скорость"
-        >
-          <strong>↓ {{ formatSpeed(torrent.downloadSpeedBytes) }}</strong>
-          <span v-if="torrent.uploadSpeedBytes">
-            ↑ {{ formatSpeed(torrent.uploadSpeedBytes) }}
-          </span>
-        </div>
-        <div
-          class="download-queue-metric"
-          role="cell"
-          data-label="Источники"
-        >
-          <strong>
-            {{ torrent.peersSendingToUs }} / {{ torrent.seedsAvailable }}
-          </strong>
-          <span>передают / сиды</span>
-        </div>
-        <div
-          class="download-queue-metric"
-          role="cell"
-          data-label="Осталось"
-        >
-          <strong>{{ formatEta(torrent.etaSeconds) }}</strong>
-        </div>
-        <div
-          class="download-queue-actions"
-          role="cell"
-          @click.stop
-        >
-          <button
-            :disabled="pendingHash === torrent.hash"
-            aria-label="Действия с загрузкой"
-            title="Действия"
-            type="button"
-            @click="
-              actionMenuHash =
-                actionMenuHash === torrent.hash ? null : torrent.hash
-            "
-          >
-            <LoaderCircle
-              v-if="pendingHash === torrent.hash"
-              class="is-spinning"
-              :size="16"
-            />
-            <Ellipsis
-              v-else
-              :size="17"
-            />
-          </button>
-          <div
-            v-if="actionMenuHash === torrent.hash"
-            class="download-action-menu"
-          >
-            <button
-              v-if="torrent.importStatus === 'orphaned'"
-              type="button"
-              @click="runAction(torrent, 'recover-orphan')"
-            >
-              <RefreshCw :size="15" />
-              Восстановить связь
-            </button>
-            <button
-              v-if="torrent.importStatus === 'orphaned'"
-              class="download-remove"
-              type="button"
-              @click="runAction(torrent, 'delete-orphan')"
-            >
-              <Trash2 :size="15" />
-              Удалить задачу и данные
-            </button>
-            <button
-              v-if="torrent.state === 'missing'"
-              class="download-remove"
-              type="button"
-              @click="runAction(torrent, 'dismiss-missing')"
-            >
-              <Trash2 :size="15" />
-              Удалить неактуальную запись
-            </button>
-            <button
-              v-if="
-                torrent.importStatus === 'ready' ||
-                torrent.importStatus === 'seeding' ||
-                torrent.importStatus === 'seeding_library'
-              "
-              type="button"
-              @click="runAction(torrent, 'finish')"
-            >
-              <Download :size="15" />
-              {{
-                torrent.importStatus === 'seeding_library'
-                  ? 'Завершить раздачу'
-                  : 'Перенести в медиатеку и завершить'
-              }}
-            </button>
-            <button
-              v-if="torrent.importStatus === 'ready'"
-              type="button"
-              @click="runAction(torrent, 'keep-seeding')"
-            >
-              <Radio :size="15" />
-              Оставить на раздаче
-            </button>
-            <button
-              v-if="
-                torrent.importStatus === 'ready' ||
-                torrent.importStatus === 'seeding'
-              "
-              type="button"
-              @click="runAction(torrent, 'move-and-seed')"
-            >
-              <Download :size="15" />
-              Перенести и продолжить раздачу
-            </button>
-            <button
-              v-if="isStopped(torrent)"
-              type="button"
-              @click="runAction(torrent, 'start')"
-            >
-              <Play :size="15" />
-              Продолжить
-            </button>
-            <button
-              v-else
-              type="button"
-              @click="runAction(torrent, 'stop')"
-            >
-              <Pause :size="15" />
-              Остановить
-            </button>
-            <button
-              type="button"
-              @click="runAction(torrent, 'verify')"
-            >
-              <BadgeCheck :size="15" />
-              Проверить данные
-            </button>
-            <button
-              type="button"
-              @click="runAction(torrent, 'reannounce')"
-            >
-              <Radio :size="15" />
-              Обновить трекеры
-            </button>
-            <button
-              v-if="torrent.importStatus === 'error'"
-              type="button"
-              @click="runAction(torrent, 'retry-import')"
-            >
-              <RefreshCw :size="15" />
-              Повторить импорт
-            </button>
-            <button
-              v-if="
-                torrent.importStatus !== 'seeding_library' &&
-                torrent.importStatus !== 'completed' &&
-                torrent.importStatus !== 'importing' &&
-                torrent.importAttemptCount === 0
-              "
-              class="download-remove"
-              type="button"
-              @click="runAction(torrent, 'delete-download')"
-            >
-              <Trash2 :size="15" />
-              Удалить загрузку и данные
-            </button>
-            <button
-              v-if="torrent.importStatus === null"
-              class="download-remove"
-              type="button"
-              @click="runAction(torrent, 'remove')"
-            >
-              <Trash2 :size="15" />
-              Убрать задачу
-            </button>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <div
+    <TorrentDetailsDrawer
       v-if="detailsTorrent"
-      class="downloads-drawer-backdrop"
-      @click.self="detailsTorrent = null"
-    >
-      <aside
-        aria-labelledby="download-details-title"
-        aria-modal="true"
-        class="downloads-drawer download-details-drawer"
-        role="dialog"
-        @keydown.esc="detailsTorrent = null"
-      >
-        <header class="downloads-drawer-header">
-          <div>
-            <span>Сведения о загрузке</span>
-            <h2 id="download-details-title">{{ detailsTorrent.name }}</h2>
-          </div>
-          <button
-            aria-label="Закрыть"
-            type="button"
-            @click="detailsTorrent = null"
-          >
-            <X :size="19" />
-          </button>
-        </header>
-        <div class="download-details-content">
-          <div class="download-details-progress">
-            <strong>{{ formatProgress(detailsTorrent.progress) }}</strong>
-            <span>{{ stateLabel(detailsTorrent) }}</span>
-            <div class="download-progress-track">
-              <span
-                :style="{ width: progressWidth(detailsTorrent.progress) }"
-              />
-            </div>
-            <small>
-              {{ formatBytes(detailsTorrent.downloadedBytes) }} из
-              {{ formatBytes(detailsTorrent.sizeBytes) }} · осталось
-              {{ formatBytes(detailsTorrent.leftUntilDoneBytes) }}
-            </small>
-          </div>
-          <dl class="download-details-grid">
-            <div>
-              <dt>Скачивание</dt>
-              <dd>{{ formatSpeed(detailsTorrent.downloadSpeedBytes) }}</dd>
-            </div>
-            <div>
-              <dt>Отдача</dt>
-              <dd>{{ formatSpeed(detailsTorrent.uploadSpeedBytes) }}</dd>
-            </div>
-            <div>
-              <dt>Передают данные</dt>
-              <dd>
-                {{ detailsTorrent.peersSendingToUs }} из
-                {{ detailsTorrent.peersConnected }}
-              </dd>
-            </div>
-            <div>
-              <dt>Доступно сидов</dt>
-              <dd>{{ detailsTorrent.seedsAvailable }}</dd>
-            </div>
-            <div>
-              <dt>Осталось</dt>
-              <dd>{{ formatEta(detailsTorrent.etaSeconds) }}</dd>
-            </div>
-            <div>
-              <dt>Свободно на диске</dt>
-              <dd>
-                {{
-                  connection.freeSpaceBytes === null
-                    ? '—'
-                    : formatBytes(connection.freeSpaceBytes)
-                }}
-              </dd>
-            </div>
-            <div>
-              <dt>Коэффициент</dt>
-              <dd>
-                {{
-                  detailsTorrent.ratio.toLocaleString('ru-RU', {
-                    maximumFractionDigits: 2,
-                  })
-                }}
-              </dd>
-            </div>
-            <div>
-              <dt>Добавлено</dt>
-              <dd>{{ formatDate(detailsTorrent.addedAt) }}</dd>
-            </div>
-            <div>
-              <dt>Активность</dt>
-              <dd>{{ formatDate(detailsTorrent.activityAt) }}</dd>
-            </div>
-          </dl>
-          <p
-            v-if="detailsTorrent.transmissionError"
-            class="download-import-error"
-          >
-            {{ detailsTorrent.transmissionError }}
-          </p>
-          <section class="download-details-files">
-            <h3>Файлы</h3>
-            <LoaderCircle
-              v-if="detailsLoading"
-              class="is-spinning"
-              :size="20"
-            />
-            <div
-              v-for="file in detailsFiles"
-              v-else
-              :key="file.index"
-            >
-              <span>{{ file.name }}</span>
-              <strong>{{ formatProgress(file.progress) }}</strong>
-            </div>
-          </section>
-        </div>
-      </aside>
-    </div>
+      :files="detailsFiles"
+      :free-space-bytes="connection.freeSpaceBytes"
+      :loading="detailsLoading"
+      :torrent="detailsTorrent"
+      @close="detailsTorrent = null"
+    />
   </section>
 </template>
