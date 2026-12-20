@@ -95,6 +95,53 @@ type File struct {
 	Size       int64   `json:"sizeBytes"`
 }
 
+/*
+ * SafetyTorrentFile и SafetyTorrent описывают свежий полный снимок RPC для
+ * проверок безопасности. В отличие от File здесь сохраняется признак выбора
+ * файла (wanted) и известность этого признака: если Transmission не сообщил
+ * fileStats, полнота файла остаётся непроверенной, а путь всё равно защищается.
+ */
+type SafetyTorrentFile struct {
+	Downloaded  int64
+	Index       int
+	Name        string
+	Priority    int
+	Progress    float64
+	Size        int64
+	Wanted      bool
+	WantedKnown bool
+}
+
+type SafetyTorrent struct {
+	AddedAt            int64
+	DownloadDir        string
+	Error              int
+	ErrorString        string
+	Files              []SafetyTorrentFile
+	Hash               string
+	Labels             []string
+	LeftUntilDoneBytes int64
+	Name               string
+	PercentDone        float64
+	State              string
+	Status             int
+	TotalSize          int64
+}
+
+/*
+ * SafetySnapshot содержит свежие данные Transmission для проверок
+ * безопасности: все задачи и конфигурацию каталога незавершённых загрузок.
+ * IncompleteDirKnown=false означает, что расположение незавершённых файлов
+ * достоверно не подтверждено; вызывающая сторона обязана вернуть блокирующее
+ * unknown, а не считать такие файлы свободными.
+ */
+type SafetySnapshot struct {
+	IncompleteDir        string
+	IncompleteDirEnabled bool
+	IncompleteDirKnown   bool
+	Torrents             []SafetyTorrent
+}
+
 type AddInput struct {
 	OriginalTitle string `json:"originalTitle"`
 	ReleaseYear   int    `json:"releaseYear"`
@@ -499,6 +546,239 @@ var torrentFields = []string{
 	"error_string", "upload_ratio",
 }
 
+var safetyTorrentFields = []string{
+	"added_date", "download_dir", "error", "error_string", "file_stats", "files",
+	"hash_string", "labels", "left_until_done", "name", "percent_done", "status", "total_size",
+}
+
+var transmissionStates = []string{
+	"stopped", "checkingQueued", "checking", "downloadQueued",
+	"downloading", "seedQueued", "uploading",
+}
+
+func requiredJSONNumber(row Object, keys ...string) (float64, bool) {
+	for _, key := range keys {
+		raw, exists := row[key]
+		if !exists {
+			continue
+		}
+		switch value := raw.(type) {
+		case float64:
+			return value, true
+		case int64:
+			return float64(value), true
+		case int:
+			return float64(value), true
+		default:
+			return 0, false
+		}
+	}
+	return 0, false
+}
+
+func requiredNonNegativeInteger(row Object, keys ...string) (int64, bool) {
+	value, ok := requiredJSONNumber(row, keys...)
+	if !ok || math.IsNaN(value) || math.IsInf(value, 0) || value != math.Trunc(value) ||
+		value < 0 || value > float64(maxSafeInteger) {
+		return 0, false
+	}
+	return int64(value), true
+}
+
+func requiredString(row Object, keys ...string) (string, bool) {
+	for _, key := range keys {
+		raw, exists := row[key]
+		if !exists {
+			continue
+		}
+		value, ok := raw.(string)
+		return value, ok
+	}
+	return "", false
+}
+
+/*
+ * incompleteSettings разбирает конфигурацию каталога незавершённых загрузок
+ * из session-get. Поддерживаются имена полей Transmission legacy (kebab-case)
+ * и JSON-RPC (snake_case). Если состояние или путь не подтверждены, known
+ * остаётся false, чтобы проверка безопасности не освобождала потенциально
+ * незавершённые файлы.
+ */
+func incompleteSettings(session Object) (enabled bool, directory string, known bool) {
+	rawEnabled, ok := objectValue(session,
+		"incomplete-dir-enabled", "incomplete_dir_enabled", "incompleteDirEnabled")
+	if !ok {
+		return false, "", false
+	}
+	value, ok := rawEnabled.(bool)
+	if !ok {
+		return false, "", false
+	}
+	if !value {
+		return false, "", true
+	}
+	rawDirectory, ok := objectValue(session,
+		"incomplete-dir", "incomplete_dir", "incompleteDir")
+	if !ok {
+		return true, "", false
+	}
+	textValue, ok := rawDirectory.(string)
+	if !ok || strings.TrimSpace(textValue) == "" || !filepath.IsAbs(textValue) {
+		return true, textValue, false
+	}
+	return true, filepath.Clean(textValue), true
+}
+
+func objectValue(row Object, keys ...string) (any, bool) {
+	for _, key := range keys {
+		if value, exists := row[key]; exists {
+			return value, true
+		}
+	}
+	return nil, false
+}
+
+/*
+ * ReadSafetySnapshot объединяет свежий список всех задач Transmission с
+ * конфигурацией incomplete-каталога. Оба запроса read-only. Если ответ
+ * session-get не содержит достоверных сведений о каталоге незавершённых
+ * файлов, снимок всё равно возвращает задачи, но IncompleteDirKnown=false:
+ * решение о блокировке принимает fileguard.
+ */
+func (c *Client) ReadSafetySnapshot(ctx context.Context) (SafetySnapshot, error) {
+	session, err := c.call(ctx, "session-get", nil)
+	if err != nil {
+		return SafetySnapshot{}, err
+	}
+	torrents, err := c.ReadSafetyTorrents(ctx)
+	if err != nil {
+		return SafetySnapshot{}, err
+	}
+	snapshot := SafetySnapshot{Torrents: torrents}
+	snapshot.IncompleteDirEnabled, snapshot.IncompleteDir, snapshot.IncompleteDirKnown = incompleteSettings(session)
+	return snapshot, nil
+}
+
+/*
+ * ReadSafetyTorrents всегда запрашивает свежий снимок всех задач Transmission,
+ * включая задачи без метки ReelShelf. Кеш ReadState предназначен только для
+ * отображения и здесь не используется: устаревший или отфильтрованный список
+ * мог бы освободить файл, который ещё использует сторонняя задача. Метод
+ * выполняет только read-only RPC (torrent-get) и не отправляет изменяющих
+ * команд. Обязательные поля, влияющие на полноту и техническое состояние,
+ * проверяются строго: отсутствующее или некорректное значение не должно
+ * превращаться в ноль и ложное подтверждение завершённости.
+ */
+func (c *Client) ReadSafetyTorrents(ctx context.Context) ([]SafetyTorrent, error) {
+	result, err := c.call(ctx, "torrent-get", Object{"fields": safetyTorrentFields})
+	if err != nil {
+		return nil, err
+	}
+	rawTorrents, ok := result["torrents"].([]any)
+	if !ok {
+		return nil, invalidTransmissionResponse()
+	}
+	torrents := make([]SafetyTorrent, 0, len(rawTorrents))
+	for _, raw := range rawTorrents {
+		row := object(raw)
+		if row == nil {
+			return nil, invalidTransmissionResponse()
+		}
+		hash := text(row, "hash_string", "hashString")
+		if hash == "" {
+			return nil, invalidTransmissionResponse()
+		}
+		downloadDir := text(row, "download_dir", "downloadDir")
+		if downloadDir == "" {
+			return nil, invalidTransmissionResponse()
+		}
+		status, ok := requiredNonNegativeInteger(row, "status")
+		if !ok || status >= int64(len(transmissionStates)) {
+			return nil, invalidTransmissionResponse()
+		}
+		errorCode, ok := requiredNonNegativeInteger(row, "error")
+		if !ok || errorCode > 3 {
+			return nil, invalidTransmissionResponse()
+		}
+		errorString := ""
+		if errorStringValue, present := objectValue(row, "error_string", "errorString"); present {
+			value, isString := errorStringValue.(string)
+			if !isString {
+				return nil, invalidTransmissionResponse()
+			}
+			errorString = value
+		}
+		leftUntilDone, ok := requiredNonNegativeInteger(row, "left_until_done", "leftUntilDone")
+		if !ok {
+			return nil, invalidTransmissionResponse()
+		}
+		rawFiles, ok := row["files"].([]any)
+		if !ok {
+			return nil, invalidTransmissionResponse()
+		}
+		rawStats, statsKnown := row["file_stats"].([]any)
+		if !statsKnown {
+			rawStats, statsKnown = row["fileStats"].([]any)
+		}
+		statsKnown = statsKnown && len(rawStats) == len(rawFiles)
+		files := make([]SafetyTorrentFile, 0, len(rawFiles))
+		for index, rawFile := range rawFiles {
+			entry := object(rawFile)
+			if entry == nil {
+				return nil, invalidTransmissionResponse()
+			}
+			name := text(entry, "name")
+			size, ok := requiredNonNegativeInteger(entry, "length")
+			if name == "" || !ok {
+				return nil, invalidTransmissionResponse()
+			}
+			downloaded, ok := requiredNonNegativeInteger(entry, "bytes_completed", "bytesCompleted")
+			if !ok || downloaded > size {
+				return nil, invalidTransmissionResponse()
+			}
+			file := SafetyTorrentFile{
+				Downloaded: downloaded,
+				Index:      index,
+				Name:       name,
+				Size:       size,
+			}
+			if size > 0 {
+				file.Progress = min(1, max(0, float64(downloaded)/float64(size)))
+			}
+			if statsKnown {
+				stat := object(rawStats[index])
+				if stat != nil {
+					file.Priority = int(max(0, number(stat, "priority")+1))
+					if wanted, known := fileWanted(stat); known {
+						file.Wanted, file.WantedKnown = wanted, true
+					}
+				}
+			}
+			files = append(files, file)
+		}
+		labels := stringValues(row, "labels")
+		if labels == nil {
+			labels = []string{}
+		}
+		torrents = append(torrents, SafetyTorrent{
+			AddedAt:            int64(max(0, number(row, "added_date", "addedDate"))),
+			DownloadDir:        downloadDir,
+			Error:              int(errorCode),
+			ErrorString:        errorString,
+			Files:              files,
+			Hash:               hash,
+			Labels:             labels,
+			LeftUntilDoneBytes: leftUntilDone,
+			Name:               text(row, "name"),
+			PercentDone:        min(1, max(0, number(row, "percent_done", "percentDone"))),
+			State:              transmissionStates[status],
+			Status:             int(status),
+			TotalSize:          count(row, "total_size", "totalSize"),
+		})
+	}
+	return torrents, nil
+}
+
 func (c *Client) ReadState(ctx context.Context, downloadsPath string, fresh bool) (State, error) {
 	c.stateMu.Lock()
 	defer c.stateMu.Unlock()
@@ -563,16 +843,17 @@ func (c *Client) ReadState(ctx context.Context, downloadsPath string, fresh bool
 	return state, nil
 }
 
+func transmissionState(status float64) string {
+	if status == math.Trunc(status) && status >= 0 && status < float64(len(transmissionStates)) {
+		return transmissionStates[int(status)]
+	}
+	return "unknown"
+}
+
 func parseTorrent(row Object) Object {
 	var seeds int64
 	for _, tracker := range array(row, "tracker_stats", "trackerStats") {
 		seeds = max(seeds, count(object(tracker), "seeder_count", "seederCount"))
-	}
-	states := []string{"stopped", "checkingQueued", "checking", "downloadQueued", "downloading", "seedQueued", "uploading"}
-	state := "unknown"
-	status := number(row, "status")
-	if status == math.Trunc(status) && status >= 0 && status < float64(len(states)) {
-		state = states[int(status)]
 	}
 	stalled, ok := row["is_stalled"].(bool)
 	if !ok {
@@ -589,7 +870,7 @@ func parseTorrent(row Object) Object {
 		"progress":         min(1, max(0, number(row, "percent_done", "percentDone", "percentComplete"))),
 		"ratio":            max(0, number(row, "upload_ratio", "uploadRatio")), "queuePosition": count(row, "queue_position", "queuePosition"),
 		"savePath": text(row, "download_dir", "downloadDir"), "seedsAvailable": seeds, "sizeBytes": count(row, "total_size", "totalSize"),
-		"state": state, "transmissionError": text(row, "error_string", "errorString"), "uploadSpeedBytes": count(row, "rate_upload", "rateUpload"),
+		"state": transmissionState(number(row, "status")), "transmissionError": text(row, "error_string", "errorString"), "uploadSpeedBytes": count(row, "rate_upload", "rateUpload"),
 	}
 }
 

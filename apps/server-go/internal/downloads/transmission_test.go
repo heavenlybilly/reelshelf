@@ -36,16 +36,18 @@ type rpcTestTorrent struct {
 }
 
 type rpcTestServer struct {
-	mu         sync.Mutex
-	t          *testing.T
-	version    string
-	modern     bool
-	token      string
-	authorized bool
-	rotateAt   int
-	successes  int
-	torrents   map[string]*rpcTestTorrent
-	methods    []string
+	mu              sync.Mutex
+	t               *testing.T
+	version         string
+	modern          bool
+	token           string
+	authorized      bool
+	rotateAt        int
+	successes       int
+	incompleteDir   string
+	incompleteDirOn bool
+	torrents        map[string]*rpcTestTorrent
+	methods         []string
 }
 
 func newRPCTestServer(t *testing.T, version string) *rpcTestServer {
@@ -75,7 +77,7 @@ var legacyFields = map[string]bool{
 	"eta": true, "hashString": true, "labels": true, "isStalled": true, "leftUntilDone": true,
 	"name": true, "peersConnected": true, "peersSendingToUs": true, "percentDone": true,
 	"rateDownload": true, "rateUpload": true, "queuePosition": true, "status": true,
-	"totalSize": true, "trackerStats": true, "errorString": true, "uploadRatio": true,
+	"totalSize": true, "trackerStats": true, "error": true, "errorString": true, "uploadRatio": true,
 	"files": true, "fileStats": true,
 }
 
@@ -84,7 +86,7 @@ var modernFields = map[string]bool{
 	"eta": true, "hash_string": true, "labels": true, "is_stalled": true, "left_until_done": true,
 	"name": true, "peers_connected": true, "peers_sending_to_us": true, "percent_done": true,
 	"rate_download": true, "rate_upload": true, "queue_position": true, "status": true,
-	"total_size": true, "tracker_stats": true, "error_string": true, "upload_ratio": true,
+	"total_size": true, "tracker_stats": true, "error": true, "error_string": true, "upload_ratio": true,
 	"files": true, "file_stats": true,
 }
 
@@ -261,7 +263,10 @@ func (s *rpcTestServer) dispatch(method string, args map[string]any) Object {
 	switch method {
 	case "session-get", "session_get":
 		if s.modern {
-			return Object{"version": "4.1.0 (test)", "rpc_version_semver": "6.0.0", "rpc_version": 18}
+			return Object{
+				"version": "4.1.0 (test)", "rpc_version_semver": "6.0.0", "rpc_version": 18,
+				"incomplete_dir_enabled": s.incompleteDirOn, "incomplete_dir": s.incompleteDir,
+			}
 		}
 		number := 16
 		semver := "5.2.0"
@@ -272,7 +277,10 @@ func (s *rpcTestServer) dispatch(method string, args map[string]any) Object {
 		if s.version == "4.1-beta.2" {
 			number, semver, version = 18, "5.4.0", "4.1.0-beta.2 (test)"
 		}
-		return Object{"version": version, "rpc-version": number, "rpc-version-semver": semver}
+		return Object{
+			"version": version, "rpc-version": number, "rpc-version-semver": semver,
+			"incomplete-dir-enabled": s.incompleteDirOn, "incomplete-dir": s.incompleteDir,
+		}
 	case "free-space", "free_space":
 		if s.modern {
 			return Object{"path": args["path"], "size_bytes": 1 << 30, "total_size": 2 << 30}
@@ -440,7 +448,7 @@ func (s *rpcTestServer) torrentRow(torrent *rpcTestTorrent) Object {
 			"is_stalled": false, "left_until_done": 0, "name": torrent.name,
 			"peers_connected": 0, "peers_sending_to_us": 0, "percent_done": progress,
 			"rate_download": 0, "rate_upload": 0, "queue_position": 0, "status": status,
-			"total_size": total, "tracker_stats": []any{}, "error_string": "",
+			"total_size": total, "tracker_stats": []any{}, "error": 0, "error_string": "",
 			"upload_ratio": 0, "files": files, "file_stats": stats,
 		}
 	}
@@ -450,7 +458,7 @@ func (s *rpcTestServer) torrentRow(torrent *rpcTestTorrent) Object {
 		"isStalled": false, "leftUntilDone": 0, "name": torrent.name,
 		"peersConnected": 0, "peersSendingToUs": 0, "percentDone": progress,
 		"rateDownload": 0, "rateUpload": 0, "queuePosition": 0, "status": status,
-		"totalSize": total, "trackerStats": []any{}, "errorString": "",
+		"totalSize": total, "trackerStats": []any{}, "error": 0, "errorString": "",
 		"uploadRatio": 0, "files": files, "fileStats": stats,
 	}
 }
@@ -512,6 +520,247 @@ func TestRPCProtocolCompatibility(t *testing.T) {
 				t.Fatalf("state after remove: %v, %v", state.Torrents, err)
 			}
 		})
+	}
+}
+
+func TestSafetyTorrentsReturnsFreshUnfilteredReadOnlySnapshot(t *testing.T) {
+	for _, version := range []string{"3.0", "4.1"} {
+		t.Run(version, func(t *testing.T) {
+			server := newRPCTestServer(t, version)
+			client := NewClient(Options{BaseURL: "http://transmission.invalid", TimeoutMs: 1000})
+			client.http.Transport = server
+			labeledHash := strings.Repeat("a", 40)
+			externalHash := strings.Repeat("b", 40)
+			server.torrents[labeledHash] = &rpcTestTorrent{
+				hash: labeledHash, name: "Labeled (2016)", downloadDir: "/downloads/Labeled (2016)",
+				labels: []string{"reelshelf"},
+				files: []rpcTestFile{
+					{name: "film.mkv", length: 100, wanted: true},
+					{name: "sample.mkv", length: 10, wanted: false},
+				},
+				started: true,
+			}
+			server.torrents[externalHash] = &rpcTestTorrent{
+				hash: externalHash, name: "External (2017)", downloadDir: "/downloads/shared",
+				files:   []rpcTestFile{{name: "External (2017)/movie.mkv", length: 200, wanted: true}},
+				started: false,
+			}
+
+			display, err := client.ReadState(context.Background(), "/downloads", false)
+			if err != nil || len(display.Torrents) != 1 || display.Torrents[0]["hash"] != labeledHash {
+				t.Fatalf("display state should stay filtered by label: %+v, %v", display.Torrents, err)
+			}
+			server.methods = nil
+			first, err := client.ReadSafetyTorrents(context.Background())
+			if err != nil || len(first) != 2 {
+				t.Fatalf("safety snapshot: %+v, %v", first, err)
+			}
+			byHash := make(map[string]SafetyTorrent)
+			for _, torrent := range first {
+				byHash[torrent.Hash] = torrent
+			}
+			external, found := byHash[externalHash]
+			if !found || external.Name != "External (2017)" || len(external.Labels) != 0 ||
+				len(external.Files) != 1 || !external.Files[0].WantedKnown || !external.Files[0].Wanted ||
+				external.Files[0].Name != "External (2017)/movie.mkv" || external.State != "stopped" {
+				t.Fatalf("external torrent missing or incomplete: %+v", external)
+			}
+			labeled := byHash[labeledHash]
+			if len(labeled.Files) != 2 || !labeled.Files[0].WantedKnown || !labeled.Files[0].Wanted ||
+				!labeled.Files[1].WantedKnown || labeled.Files[1].Wanted {
+				t.Fatalf("wanted flags were not preserved: %+v", labeled.Files)
+			}
+
+			// Кеш отображения не должен влиять на свежий снимок безопасности.
+			addedHash := strings.Repeat("c", 40)
+			server.torrents[addedHash] = &rpcTestTorrent{
+				hash: addedHash, name: "Added (2018)", downloadDir: "/downloads/Added (2018)",
+				files: []rpcTestFile{{name: "movie.mkv", length: 1, wanted: true}},
+			}
+			second, err := client.ReadSafetyTorrents(context.Background())
+			if err != nil || len(second) != 3 {
+				t.Fatalf("second fresh safety snapshot: %+v, %v", second, err)
+			}
+			for _, method := range server.methods {
+				switch method {
+				case "session-get", "session_get", "torrent-get", "torrent_get":
+				default:
+					t.Fatalf("safety snapshot called non-read-only method %q", method)
+				}
+			}
+		})
+	}
+}
+
+func TestSafetyTorrentsRejectsIncompleteResponse(t *testing.T) {
+	for name, response := range map[string]string{
+		"missing torrents": `{"result":"success","arguments":{}}`,
+		"missing hash":     `{"result":"success","arguments":{"torrents":[{"name":"x","downloadDir":"/downloads","files":[]}]}}`,
+		"missing dir":      `{"result":"success","arguments":{"torrents":[{"hashString":"abc","name":"x","files":[]}]}}`,
+		"missing files":    `{"result":"success","arguments":{"torrents":[{"hashString":"abc","name":"x","downloadDir":"/downloads"}]}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			client := NewClient(Options{BaseURL: "http://transmission.invalid", TimeoutMs: 1000})
+			client.http.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				var rpc struct {
+					Method string
+				}
+				if err := json.NewDecoder(req.Body).Decode(&rpc); err != nil {
+					t.Fatal(err)
+				}
+				body := `{"result":"success","arguments":{"version":"3.00","rpc-version":16}}`
+				if rpc.Method == "torrent-get" {
+					body = response
+				}
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})
+			_, err := client.ReadSafetyTorrents(context.Background())
+			var public *Error
+			if !errors.As(err, &public) || public.Code != "TRANSMISSION_RESPONSE_INVALID" {
+				t.Fatalf("incomplete response must be rejected, got %v", err)
+			}
+		})
+	}
+}
+
+func TestSafetyTorrentsRejectsMissingOrInvalidCompletenessFields(t *testing.T) {
+	newRow := func() map[string]any {
+		return map[string]any{
+			"hashString": strings.Repeat("a", 40), "name": "Film (2016)", "downloadDir": "/downloads/Film (2016)",
+			"status": 6, "error": 0, "errorString": "", "leftUntilDone": 0, "totalSize": 100, "percentDone": 1,
+			"files":     []any{map[string]any{"name": "Film (2016).mkv", "length": 100, "bytesCompleted": 100}},
+			"fileStats": []any{map[string]any{"priority": 1, "wanted": true}},
+		}
+	}
+	fileOf := func(row map[string]any) map[string]any {
+		return row["files"].([]any)[0].(map[string]any)
+	}
+	mutations := map[string]func(map[string]any){
+		"missing status":          func(row map[string]any) { delete(row, "status") },
+		"text status":             func(row map[string]any) { row["status"] = "seeding" },
+		"fractional status":       func(row map[string]any) { row["status"] = 4.5 },
+		"unknown status":          func(row map[string]any) { row["status"] = 99 },
+		"missing error":           func(row map[string]any) { delete(row, "error") },
+		"negative error":          func(row map[string]any) { row["error"] = -1 },
+		"unknown error":           func(row map[string]any) { row["error"] = 9 },
+		"invalid error string":    func(row map[string]any) { row["errorString"] = 7 },
+		"missing left until done": func(row map[string]any) { delete(row, "leftUntilDone") },
+		"negative left":           func(row map[string]any) { row["leftUntilDone"] = -1 },
+		"text left":               func(row map[string]any) { row["leftUntilDone"] = "0" },
+		"missing file length":     func(row map[string]any) { delete(fileOf(row), "length") },
+		"negative file length":    func(row map[string]any) { fileOf(row)["length"] = -1 },
+		"missing bytes completed": func(row map[string]any) { delete(fileOf(row), "bytesCompleted") },
+		"negative completed":      func(row map[string]any) { fileOf(row)["bytesCompleted"] = -3 },
+		"text completed":          func(row map[string]any) { fileOf(row)["bytesCompleted"] = "100" },
+		"completed over length": func(row map[string]any) {
+			fileOf(row)["bytesCompleted"] = 101
+		},
+	}
+	for name, mutate := range mutations {
+		t.Run(name, func(t *testing.T) {
+			row := newRow()
+			mutate(row)
+			body, err := json.Marshal(Object{
+				"result":    "success",
+				"arguments": Object{"torrents": []any{row}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := NewClient(Options{BaseURL: "http://transmission.invalid", TimeoutMs: 1000})
+			client.http.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				var rpc struct {
+					Method string
+				}
+				if err := json.NewDecoder(req.Body).Decode(&rpc); err != nil {
+					t.Fatal(err)
+				}
+				response := `{"result":"success","arguments":{"version":"3.00","rpc-version":16}}`
+				if rpc.Method == "torrent-get" {
+					response = string(body)
+				}
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(response))}, nil
+			})
+			_, err = client.ReadSafetyTorrents(context.Background())
+			var public *Error
+			if !errors.As(err, &public) || public.Code != "TRANSMISSION_RESPONSE_INVALID" {
+				t.Fatalf("invalid completeness field accepted: %v", err)
+			}
+		})
+	}
+
+	row := newRow()
+	body, err := json.Marshal(Object{"result": "success", "arguments": Object{"torrents": []any{row}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := NewClient(Options{BaseURL: "http://transmission.invalid", TimeoutMs: 1000})
+	client.http.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		var rpc struct {
+			Method string
+		}
+		if err := json.NewDecoder(req.Body).Decode(&rpc); err != nil {
+			t.Fatal(err)
+		}
+		response := `{"result":"success","arguments":{"version":"3.00","rpc-version":16}}`
+		if rpc.Method == "torrent-get" {
+			response = string(body)
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(response))}, nil
+	})
+	torrents, err := client.ReadSafetyTorrents(context.Background())
+	if err != nil || len(torrents) != 1 || torrents[0].Status != 6 || torrents[0].Error != 0 ||
+		torrents[0].LeftUntilDoneBytes != 0 || len(torrents[0].Files) != 1 ||
+		torrents[0].Files[0].Size != 100 || torrents[0].Files[0].Downloaded != 100 {
+		t.Fatalf("valid response rejected: %+v, %v", torrents, err)
+	}
+}
+
+func TestSafetySnapshotReadsIncompleteDirectoryConfiguration(t *testing.T) {
+	for _, version := range []string{"3.0", "4.1"} {
+		t.Run(version, func(t *testing.T) {
+			server := newRPCTestServer(t, version)
+			server.incompleteDirOn = true
+			server.incompleteDir = "/downloads/.incomplete"
+			client := NewClient(Options{BaseURL: "http://transmission.invalid", TimeoutMs: 1000})
+			client.http.Transport = server
+			snapshot, err := client.ReadSafetySnapshot(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !snapshot.IncompleteDirKnown || !snapshot.IncompleteDirEnabled || snapshot.IncompleteDir != "/downloads/.incomplete" {
+				t.Fatalf("incomplete settings not parsed: %+v", snapshot)
+			}
+			if len(snapshot.Torrents) != 0 {
+				t.Fatalf("unexpected torrents: %+v", snapshot.Torrents)
+			}
+			for _, method := range server.methods {
+				switch method {
+				case "session-get", "session_get", "torrent-get", "torrent_get":
+				default:
+					t.Fatalf("safety snapshot called non-read-only method %q", method)
+				}
+			}
+		})
+	}
+
+	client := NewClient(Options{BaseURL: "http://transmission.invalid", TimeoutMs: 1000})
+	client.http.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		var rpc struct {
+			Method string
+		}
+		if err := json.NewDecoder(req.Body).Decode(&rpc); err != nil {
+			t.Fatal(err)
+		}
+		response := `{"result":"success","arguments":{"version":"3.00","rpc-version":16}}`
+		if rpc.Method == "torrent-get" {
+			response = `{"result":"success","arguments":{"torrents":[]}}`
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(response))}, nil
+	})
+	snapshot, err := client.ReadSafetySnapshot(context.Background())
+	if err != nil || snapshot.IncompleteDirKnown {
+		t.Fatalf("missing incomplete configuration must be unknown: %+v, %v", snapshot, err)
 	}
 }
 
