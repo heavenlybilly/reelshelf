@@ -49,7 +49,9 @@ func TestHTTPAuthAndSettingsOnMigratedDatabase(t *testing.T) {
 		return w
 	}
 	request("GET", "/api/library", "", "", 401)
-	setup := request("POST", "/api/auth/setup", `{"username":"admin","password":"existing-password"}`, "", 200)
+	setupSecret := testSetupSecret(t, db)
+	setup := request("POST", "/api/auth/setup",
+		fmt.Sprintf(`{"username":"admin","password":"existing-password","setupSecret":%q}`, setupSecret), "", 200)
 	cookie = setup.Result().Cookies()[0]
 	if !cookie.HttpOnly || cookie.SameSite != http.SameSiteStrictMode {
 		t.Fatal("missing session cookie attributes")
@@ -137,7 +139,10 @@ func TestLibraryLifecycleThroughHTTP(t *testing.T) {
 		}
 		return result
 	}
-	auth := request("POST", "/api/auth/setup", object{"username": "admin", "password": "testing-password"}, 200)
+	setupSecret := testSetupSecret(t, db)
+	auth := request("POST", "/api/auth/setup", object{
+		"username": "admin", "password": "testing-password", "setupSecret": setupSecret,
+	}, 200)
 	csrf = auth["csrfToken"].(string)
 	request("PUT", "/api/settings/media-path", object{"mediaPath": media, "revision": 1}, 200)
 	scan := func(added, changed, removed float64) object {
@@ -252,9 +257,12 @@ func TestAuthRateLimitAndPasswordReset(t *testing.T) {
 		}
 		return w
 	}
-	setup := request("POST", "/api/auth/setup", `{"username":"admin","password":"old-password"}`, nil, 200)
+	setupSecret := testSetupSecret(t, db)
+	setup := request("POST", "/api/auth/setup",
+		fmt.Sprintf(`{"username":"admin","password":"old-password","setupSecret":%q}`, setupSecret), nil, 200)
 	cookie := setup.Result().Cookies()[0]
-	request("POST", "/api/auth/setup", `{"username":"other","password":"other-password"}`, nil, 409)
+	request("POST", "/api/auth/setup",
+		fmt.Sprintf(`{"username":"other","password":"other-password","setupSecret":%q}`, setupSecret), nil, 409)
 	for i := 0; i < 5; i++ {
 		request("POST", "/api/auth/login", `{"username":"unknown","password":"invalid"}`, nil, 401)
 	}

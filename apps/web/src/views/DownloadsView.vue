@@ -18,7 +18,6 @@ import {
   FileUp,
   File as FileIcon,
   FileVideo2,
-  HardDrive,
   Trash2,
   BadgeCheck,
   Upload,
@@ -110,20 +109,6 @@ const selectedPreviewFile = computed(() => {
   );
 });
 
-const selectedFileFits = computed(() => {
-  const available = connection.value.freeSpaceBytes;
-  const required = selectedPreviewFile.value?.sizeBytes;
-
-  return available === null || required === undefined || required <= available;
-});
-
-const totalRemainingBytes = computed(() =>
-  torrents.value.reduce(
-    (total, torrent) => total + torrent.leftUntilDoneBytes,
-    0,
-  ),
-);
-
 function formatBytes(bytes: number): string {
   if (bytes <= 0) {
     return '0 Б';
@@ -201,13 +186,6 @@ function isStopped(torrent: TorrentDownload): boolean {
   return torrent.state.toLowerCase().includes('stopped');
 }
 
-function hasInsufficientSpace(torrent: TorrentDownload): boolean {
-  return (
-    connection.value.freeSpaceBytes !== null &&
-    torrent.leftUntilDoneBytes > connection.value.freeSpaceBytes
-  );
-}
-
 function stateLabel(torrent: TorrentDownload): string {
   if (torrent.importStatus === 'completed') {
     return 'В библиотеке';
@@ -239,10 +217,6 @@ function stateLabel(torrent: TorrentDownload): string {
 
   if (torrent.transmissionError) {
     return 'Ошибка Transmission';
-  }
-
-  if (hasInsufficientSpace(torrent)) {
-    return 'Недостаточно места';
   }
 
   const state = torrent.state.toLowerCase();
@@ -871,20 +845,6 @@ onBeforeUnmount(() => {
             <small v-if="selectedMovie">TMDB {{ selectedMovie.tmdbId }}</small>
             <small v-else>Без привязки к TMDB</small>
           </div>
-          <div
-            v-if="selectedPreviewFile && connection.freeSpaceBytes !== null"
-            class="torrent-space-check"
-            :class="{ 'is-error': !selectedFileFits }"
-          >
-            <HardDrive :size="17" />
-            <span>
-              Нужно {{ formatBytes(selectedPreviewFile.sizeBytes) }} · доступно
-              {{ formatBytes(connection.freeSpaceBytes) }}
-            </span>
-            <strong>
-              {{ selectedFileFits ? 'Места достаточно' : 'Недостаточно места' }}
-            </strong>
-          </div>
           <div class="torrent-upload-actions">
             <input
               ref="torrentInput"
@@ -929,8 +889,7 @@ onBeforeUnmount(() => {
                 connection.status !== 'connected' ||
                 !selectedTorrent ||
                 !finalMovieName ||
-                !selectedPreviewFile ||
-                !selectedFileFits
+                !selectedPreviewFile
               "
               type="submit"
             >
@@ -981,9 +940,6 @@ onBeforeUnmount(() => {
       >
         <small v-if="connection.freeSpaceBytes !== null">
           {{ formatBytes(connection.freeSpaceBytes) }} свободно
-          <template v-if="totalRemainingBytes">
-            · {{ formatBytes(totalRemainingBytes) }} осталось
-          </template>
         </small>
         <span>{{ torrents.length }}</span>
       </div>
@@ -1092,10 +1048,9 @@ onBeforeUnmount(() => {
             <span
               :class="{
                 'is-warning':
-                  (torrent.importStatus !== 'ready' &&
-                    torrent.isStalled &&
-                    torrent.peersSendingToUs === 0) ||
-                  hasInsufficientSpace(torrent),
+                  torrent.importStatus !== 'ready' &&
+                  torrent.isStalled &&
+                  torrent.peersSendingToUs === 0,
                 'is-error': Boolean(torrent.transmissionError),
               }"
             >

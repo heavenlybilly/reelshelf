@@ -243,9 +243,12 @@ func (s *Server) addTorrent(w http.ResponseWriter, r *http.Request) (any, error)
 
 func readTorrentForm(w http.ResponseWriter, r *http.Request) ([]byte, map[string]string, error) {
 	const limit = 10 * 1024 * 1024
-	r.Body = http.MaxBytesReader(w, r.Body, limit+64*1024)
+	r.Body = http.MaxBytesReader(w, r.Body, limit+256*1024)
 	reader, err := r.MultipartReader()
 	if err != nil {
+		if isRequestTooLarge(err) {
+			return nil, nil, requestTooLarge()
+		}
 		return nil, nil, &HTTPError{"TORRENT_FILE_INVALID", "Выберите файл с расширением .torrent.", 400}
 	}
 	fields := make(map[string]string)
@@ -259,6 +262,9 @@ func readTorrentForm(w http.ResponseWriter, r *http.Request) ([]byte, map[string
 			return data, fields, nil
 		}
 		if err != nil {
+			if isRequestTooLarge(err) {
+				return nil, nil, requestTooLarge()
+			}
 			return nil, nil, invalidRequest()
 		}
 		if name := part.FileName(); name != "" {
@@ -267,6 +273,9 @@ func readTorrentForm(w http.ResponseWriter, r *http.Request) ([]byte, map[string
 			}
 			data, err = io.ReadAll(io.LimitReader(part, limit+1))
 			if err != nil {
+				if isRequestTooLarge(err) {
+					return nil, nil, requestTooLarge()
+				}
 				return nil, nil, invalidRequest()
 			}
 			if len(data) > limit {
@@ -274,7 +283,13 @@ func readTorrentForm(w http.ResponseWriter, r *http.Request) ([]byte, map[string
 			}
 		} else {
 			value, err := io.ReadAll(io.LimitReader(part, 4097))
-			if err != nil || len(value) > 4096 {
+			if err != nil {
+				if isRequestTooLarge(err) {
+					return nil, nil, requestTooLarge()
+				}
+				return nil, nil, invalidRequest()
+			}
+			if len(value) > 4096 {
 				return nil, nil, invalidRequest()
 			}
 			fields[part.FormName()] = strings.TrimSpace(string(value))

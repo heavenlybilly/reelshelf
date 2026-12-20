@@ -269,18 +269,23 @@ paths_action() {
 
 configure_action() {
     apt_missing python3
-    local host port secure language token log_level
+    local host port secure language token log_level trusted
     host=$(ask 'HTTP-адрес' "$(env_get HOST 0.0.0.0)")
     port=$(ask 'HTTP-порт' "$(env_get PORT 3000)")
     [[ $host == 127.0.0.1 || $host == 0.0.0.0 ]] || { die 'Выберите 127.0.0.1 или 0.0.0.0.'; return 1; }
     [[ $port =~ ^[0-9]{1,5}$ ]] && ((10#$port >= 1 && 10#$port <= 65535)) || { die 'Недопустимый порт.'; return 1; }
     secure=$(ask 'HTTPS через reverse proxy / secure cookies (true/false)' "$(env_get AUTH_SECURE_COOKIES false)")
     [[ $secure == true || $secure == false ]] || { die 'Выберите true или false.'; return 1; }
+    trusted=$(ask 'Доверенные reverse proxy (IP/CIDR через запятую; пусто — прямое подключение)' "$(env_get TRUSTED_PROXIES '')")
+    case $trusted in
+        *$'\n'*|*$'\r'*|*$'\t'*) die 'Недопустимые управляющие символы в TRUSTED_PROXIES.'; return 1 ;;
+    esac
+    if [[ -n $trusted && ! $trusted =~ ^[0-9A-Fa-f.,:/\ -]+$ ]]; then die 'Укажите IP-адреса или CIDR через запятую.'; return 1; fi
     language=$(ask 'Язык TMDB' "$(env_get TMDB_LANGUAGE ru-RU)")
     [[ $language =~ ^[a-z]{2}-[A-Z]{2}$ ]] || { die 'Формат языка: ru-RU.'; return 1; }
     log_level=$(ask 'Уровень логирования (debug/info/warn/error/silent)' "$(env_get LOG_LEVEL info)")
     case $log_level in debug|info|warn|error|silent) ;; *) die 'Недопустимый уровень логирования.'; return 1 ;; esac
-    env_set HOST "$host" PORT "$((10#$port))" AUTH_SECURE_COOKIES "$secure" TMDB_LANGUAGE "$language" LOG_LEVEL "$log_level"
+    env_set HOST "$host" PORT "$((10#$port))" AUTH_SECURE_COOKIES "$secure" TRUSTED_PROXIES "$trusted" TMDB_LANGUAGE "$language" LOG_LEVEL "$log_level"
     if [[ -z $(env_get TMDB_API_TOKEN) ]]; then
         token=$(secret 'TMDB API Read Access Token (Enter — пропустить)')
         [[ -z $token ]] || env_set TMDB_API_TOKEN "$token"
@@ -447,7 +452,7 @@ with sqlite3.connect(sys.argv[1]) as db:
 PY
 }
 start_service() {
-    local root
+    local root secret
     root=$(installed_root) || { die 'Приложение ещё не установлено.'; return 1; }
     read_database "$root"
     systemctl enable --now "$SERVICE"
@@ -462,6 +467,11 @@ except OSError:
 PY
     then say 'API доступен, readiness ещё не готова. Проверьте настройки и монтирование.'; fi
     python3 "$HELPER" rpc "$ENV_FILE" || say 'Transmission недоступен. Повторите этап настройки RPC.'
+    if secret=$(runuser -u "$ACCOUNT" -- env -i PATH=/usr/bin:/bin REELSHELF_ROOT="$root" DATABASE_PATH="$database" "$root/reelshelf" setup-secret 2>/dev/null); then
+        say "Секрет первичной настройки: $secret"
+        say 'Он действует до создания администратора. Если секрет утерян, выполните на сервере:'
+        say "sudo runuser -u $ACCOUNT -- env REELSHELF_ROOT=$root DATABASE_PATH=$database $root/reelshelf setup-secret"
+    fi
     say "ReelShelf: http://<IP-контейнера>:$port"
 }
 

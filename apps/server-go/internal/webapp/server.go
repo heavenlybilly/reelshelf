@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -40,8 +41,9 @@ type Server struct {
 	transmission    *downloads.Service
 	storage         *storage.Guard
 	tmdb            *metadata
-	authSlots       chan struct{}
+	authLimiter     *authLimiter
 	dummyHash       string
+	trustedProxies  []*net.IPNet
 	activeMu        sync.Mutex
 	activeDownloads map[string]bool
 	ctx             context.Context
@@ -54,6 +56,11 @@ type Server struct {
 
 func New(config Config, db *sql.DB) (*Server, error) {
 	ctx, cancel := context.WithCancel(context.Background())
+	trustedProxies, err := parseTrustedProxies(config.TrustedProxies)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
 	var storedMediaIdentity, storedDownloadsIdentity sql.NullString
 	if err := db.QueryRow(`SELECT media_mount_identity, downloads_mount_identity
 		FROM app_settings WHERE id = 1`).Scan(&storedMediaIdentity, &storedDownloadsIdentity); err != nil {
@@ -77,17 +84,26 @@ func New(config Config, db *sql.DB) (*Server, error) {
 		fmt.Fprintln(os.Stderr, "storage mount identity:", err)
 	}
 	s := &Server{config: config, db: db, ctx: ctx, cancel: cancel, mux: http.NewServeMux(),
-		authSlots: make(chan struct{}, 4), activeDownloads: make(map[string]bool), tmdbQueue: make(chan struct{}, 1),
-		storage: guard}
+		authLimiter: newAuthLimiter(authMaxActive, authMaxWaiting), activeDownloads: make(map[string]bool),
+		tmdbQueue: make(chan struct{}, 1), storage: guard, trustedProxies: trustedProxies}
 	settings, err := s.readSettings()
 	if err != nil {
 		cancel()
 		return nil, err
 	}
-	s.dummyHash, err = hashPassword("invalid-password-placeholder")
+	s.dummyHash, err = cachedDummyHash()
 	if err != nil {
 		cancel()
 		return nil, err
+	}
+	if config.SetupSecret != "" {
+		if err := initializeSetupSecret(db, config.SetupSecret); err != nil {
+			cancel()
+			return nil, err
+		}
+	}
+	if err := cleanupAuthState(db, time.Now().UnixMilli()); err != nil {
+		fmt.Fprintln(os.Stderr, "auth cleanup:", err)
 	}
 	// Файловые операции с сохранённым намерением восстанавливаются после
 	// проверки хранилища ниже; остальные прерванные операции сразу помечаются
@@ -150,6 +166,20 @@ func New(config Config, db *sql.DB) (*Server, error) {
 		s.background.Go(func() { s.transmission.Watch(ctx) })
 	}
 	s.background.Go(func() { s.library.Schedule(time.Duration(settings.ScanIntervalSeconds) * time.Second) })
+	s.background.Go(func() {
+		ticker := time.NewTicker(10 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if err := cleanupAuthState(db, time.Now().UnixMilli()); err != nil {
+					fmt.Fprintln(os.Stderr, "auth cleanup:", err)
+				}
+			}
+		}
+	})
 	s.registerRoutes()
 	return s, nil
 }
@@ -166,6 +196,7 @@ type requestContextKey int
 const (
 	requestIDKey requestContextKey = iota
 	sessionKey
+	clientIPKey
 )
 
 func sessionFrom(r *http.Request) *session {
@@ -176,32 +207,43 @@ func sessionFrom(r *http.Request) *session {
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx := context.WithValue(r.Context(), requestIDKey, fmt.Sprintf("req-%x", s.requestID.Add(1)))
 	r = r.WithContext(ctx)
+	ip := s.clientIP(r)
+	ctx = context.WithValue(ctx, clientIPKey, ip)
+	r = r.WithContext(ctx)
+	s.setSecurityHeaders(w, r)
 	path := r.URL.Path
-	public := path == "/api/auth/status" || path == "/api/auth/setup" || path == "/api/auth/login" ||
-		path == "/api/health" || path == "/api/health/live" || path == "/api/health/ready"
-	if strings.HasPrefix(path, "/api/auth/") {
+	isAPI := path == "/api" || strings.HasPrefix(path, "/api/")
+	if isAPI {
 		w.Header().Set("Cache-Control", "no-store")
 	}
 	if s.ctx.Err() != nil && !strings.HasPrefix(path, "/api/health/") {
 		writeError(w, r, &HTTPError{"SERVER_STOPPING", "Сервер завершает работу.", 503})
 		return
 	}
-	isAPI := path == "/api" || strings.HasPrefix(path, "/api/")
+	if isAPI && isMutatingMethod(r.Method) && !s.sameOriginRequest(r) {
+		writeError(w, r, &HTTPError{"CSRF_ORIGIN_INVALID", "Запрос с другого источника отклонён.", 403})
+		return
+	}
+	public := isPublicEndpoint(r.Method, path)
+	statusEndpoint := r.Method == http.MethodGet && path == "/api/auth/status"
 	html := !isAPI && r.Method == http.MethodGet && strings.Contains(r.Header.Get("Accept"), "text/html")
-	if (isAPI && !public) || path == "/api/auth/status" || html {
+	if (isAPI && !public) || statusEndpoint || html {
 		current, err := s.authenticate(r)
 		if err != nil {
 			writeError(w, r, err)
 			return
+		}
+		if current == nil {
+			if _, cookieErr := r.Cookie(sessionCookie); cookieErr == nil {
+				s.clearSessionCookie(w)
+			}
 		}
 		if isAPI && !public {
 			if current == nil {
 				writeError(w, r, authRequired())
 				return
 			}
-			switch r.Method {
-			case http.MethodGet, http.MethodHead, http.MethodOptions:
-			default:
+			if isMutatingMethod(r.Method) {
 				token := r.Header.Get("X-CSRF-Token")
 				if token == "" || subtle.ConstantTimeCompare([]byte(tokenHash(token)), []byte(current.CSRFHash)) != 1 {
 					writeError(w, r, &HTTPError{"CSRF_INVALID", "Проверка безопасности запроса не пройдена.", 403})
@@ -267,12 +309,27 @@ func notFound() error {
 	return &HTTPError{"NOT_FOUND", "Ресурс не найден.", 404}
 }
 
+func requestTooLarge() error {
+	return &HTTPError{"HTTP_413", "Слишком большой запрос.", 413}
+}
+
+func isRequestTooLarge(err error) bool {
+	var maxErr *http.MaxBytesError
+	return errors.As(err, &maxErr) || strings.Contains(err.Error(), "request body too large")
+}
+
 func decode(w http.ResponseWriter, r *http.Request, target any) error {
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
 	if err := decoder.Decode(target); err != nil {
+		if isRequestTooLarge(err) {
+			return requestTooLarge()
+		}
 		return invalidRequest()
 	}
 	if err := decoder.Decode(new(any)); err != io.EOF {
+		if isRequestTooLarge(err) {
+			return requestTooLarge()
+		}
 		return invalidRequest()
 	}
 	return nil
@@ -293,25 +350,36 @@ func (s *Server) static(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, notFound())
 		return
 	}
-	if name := strings.TrimPrefix(path, "/"); name != "" && filepath.IsLocal(name) {
-		target := filepath.Join(s.config.Assets, name)
-		if info, err := os.Stat(target); err == nil && info.Mode().IsRegular() {
-			http.ServeFile(w, r, target)
+	root, err := os.OpenRoot(s.config.Assets)
+	if err != nil {
+		writeError(w, r, notFound())
+		return
+	}
+	defer root.Close()
+	serveFile := func(name, displayName string) bool {
+		file, err := root.Open(name)
+		if err != nil {
+			return false
+		}
+		defer file.Close()
+		info, err := file.Stat()
+		if err != nil || !info.Mode().IsRegular() {
+			return false
+		}
+		if displayName == "index.html" {
+			w.Header().Set("Cache-Control", "no-cache")
+		}
+		http.ServeContent(w, r, displayName, info.ModTime(), file)
+		return true
+	}
+	if name := strings.TrimPrefix(path, "/"); name != "" && filepath.IsLocal(filepath.FromSlash(name)) {
+		if serveFile(filepath.FromSlash(name), filepath.Base(name)) {
 			return
 		}
 	}
 	if !strings.Contains(path, ".") {
-		index := filepath.Join(s.config.Assets, "index.html")
-		if _, err := os.Stat(index); err == nil {
-			file, err := os.Open(index)
-			if err == nil {
-				defer file.Close()
-				info, err := file.Stat()
-				if err == nil {
-					http.ServeContent(w, r, "index.html", info.ModTime(), file)
-					return
-				}
-			}
+		if serveFile("index.html", "index.html") {
+			return
 		}
 	}
 	writeError(w, r, notFound())

@@ -16,6 +16,7 @@ import {
   type TrashState,
 } from '@reelshelf/contracts';
 import { useAuthState } from './auth';
+import { apiFetch } from './client';
 
 function readErrorMessage(payload: unknown): string {
   if (
@@ -34,7 +35,7 @@ function readErrorMessage(payload: unknown): string {
 }
 
 export async function loadLibrary(): Promise<LibraryState> {
-  const response = await fetch('/api/library');
+  const response = await apiFetch('/api/library');
   const payload: unknown = await response.json();
 
   if (!response.ok) {
@@ -55,7 +56,7 @@ export async function startLibraryScan(): Promise<LibraryScanStarted> {
     throw new Error('Отсутствует защитный токен сессии.');
   }
 
-  const response = await fetch('/api/library/scan', {
+  const response = await apiFetch('/api/library/scan', {
     headers: {
       'x-csrf-token': auth.csrfToken,
     },
@@ -91,7 +92,7 @@ export async function saveFileMovie(
     throw new Error('Отсутствует защитный токен сессии.');
   }
 
-  const response = await fetch(`/api/library/files/${fileId}/movie`, {
+  const response = await apiFetch(`/api/library/files/${fileId}/movie`, {
     body: JSON.stringify(input),
     headers: {
       'content-type': 'application/json',
@@ -196,7 +197,7 @@ export async function moveMediaFileToTrash(
 }
 
 export async function loadTrash(): Promise<TrashState> {
-  const response = await fetch('/api/library/trash');
+  const response = await apiFetch('/api/library/trash');
   const payload: unknown = await response.json();
 
   if (!response.ok) {
@@ -260,7 +261,7 @@ async function protectedJsonRequest(
     headers['content-type'] = 'application/json';
   }
 
-  const response = await fetch(url, {
+  const response = await apiFetch(url, {
     body: body === undefined ? undefined : JSON.stringify(body),
     headers,
     method,

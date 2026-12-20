@@ -316,6 +316,16 @@ button:focus-visible {
   width: 100%;
 }
 
+.logout-error {
+  color: #f0a1a1;
+  font-size: 12px;
+  margin: 0 10px 8px;
+}
+
+.logout-button:disabled {
+  opacity: 0.6;
+}
+
 .logout-button:hover {
   background: #ffffff08;
   color: #eeeef4;
@@ -2867,34 +2877,6 @@ h1 {
   color: #bca9e3;
   font-size: 11px;
   white-space: nowrap;
-}
-
-.torrent-space-check {
-  align-items: center;
-  background: #1930275c;
-  border: 1px solid #3b6b574d;
-  color: #9dcdb9;
-  display: grid;
-  font-size: 11px;
-  gap: 10px;
-  grid-template-columns: auto minmax(0, 1fr) auto;
-  padding: 11px 13px;
-}
-
-.torrent-space-check strong {
-  color: #a9ddc6;
-  font-size: 10px;
-  font-weight: 600;
-}
-
-.torrent-space-check.is-error {
-  background: #3a20265c;
-  border-color: #6d35434d;
-  color: #dca0ae;
-}
-
-.torrent-space-check.is-error strong {
-  color: #ef9fb1;
 }
 
 .torrent-final-name {

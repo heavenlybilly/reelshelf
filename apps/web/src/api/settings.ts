@@ -1,5 +1,6 @@
 import { isSettings, type Settings } from '@reelshelf/contracts';
 import { useAuthState } from './auth';
+import { apiFetch } from './client';
 
 function readError(payload: unknown): string {
   if (
@@ -32,7 +33,7 @@ async function readSettingsResponse(response: Response): Promise<Settings> {
 }
 
 export async function loadSettings(): Promise<Settings> {
-  return readSettingsResponse(await fetch('/api/settings'));
+  return readSettingsResponse(await apiFetch('/api/settings'));
 }
 
 export async function saveMediaPath(
@@ -46,7 +47,7 @@ export async function saveMediaPath(
   }
 
   return readSettingsResponse(
-    await fetch('/api/settings/media-path', {
+    await apiFetch('/api/settings/media-path', {
       body: JSON.stringify({
         mediaPath,
         revision,
@@ -71,7 +72,7 @@ export async function saveDownloadsPath(
   }
 
   return readSettingsResponse(
-    await fetch('/api/settings/downloads-path', {
+    await apiFetch('/api/settings/downloads-path', {
       body: JSON.stringify({
         downloadsPath,
         revision,

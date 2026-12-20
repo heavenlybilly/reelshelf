@@ -10,6 +10,7 @@ import {
   type TorrentPreview,
 } from '@reelshelf/contracts';
 import { useAuthState } from './auth';
+import { apiFetch } from './client';
 
 function readErrorMessage(payload: unknown): string {
   if (
@@ -28,7 +29,7 @@ function readErrorMessage(payload: unknown): string {
 }
 
 export async function loadDownloads(): Promise<DownloadsState> {
-  const response = await fetch('/api/downloads');
+  const response = await apiFetch('/api/downloads');
   const payload: unknown = await response.json();
 
   if (!response.ok) {
@@ -65,7 +66,7 @@ export async function changeTorrentState(
     throw new Error('Отсутствует защитный токен сессии.');
   }
 
-  const response = await fetch(`/api/downloads/${hash}/${action}`, {
+  const response = await apiFetch(`/api/downloads/${hash}/${action}`, {
     headers: {
       'x-csrf-token': auth.csrfToken,
     },
@@ -88,7 +89,7 @@ export async function changeTorrentState(
 }
 
 export async function loadTorrentFiles(hash: string): Promise<TorrentFile[]> {
-  const response = await fetch(`/api/downloads/${hash}/files`);
+  const response = await apiFetch(`/api/downloads/${hash}/files`);
   const payload: unknown = await response.json();
 
   if (!response.ok) {
@@ -129,7 +130,7 @@ export async function addTorrent(
     body.append('tmdbId', String(movie.tmdbId));
   }
   body.append('torrent', torrent);
-  const response = await fetch('/api/downloads', {
+  const response = await apiFetch('/api/downloads', {
     body,
     headers: {
       'x-csrf-token': auth.csrfToken,
@@ -152,7 +153,7 @@ export async function previewTorrent(torrent: File): Promise<TorrentPreview> {
 
   const body = new FormData();
   body.append('torrent', torrent);
-  const response = await fetch('/api/downloads/preview', {
+  const response = await apiFetch('/api/downloads/preview', {
     body,
     headers: {
       'x-csrf-token': auth.csrfToken,
@@ -175,7 +176,7 @@ export async function previewTorrent(torrent: File): Promise<TorrentPreview> {
 export async function loadDownloadMovieByTmdbId(
   tmdbId: number,
 ): Promise<TmdbCandidate> {
-  const response = await fetch(`/api/downloads/tmdb/${tmdbId}`);
+  const response = await apiFetch(`/api/downloads/tmdb/${tmdbId}`);
   const payload: unknown = await response.json();
 
   if (!response.ok) {
@@ -201,7 +202,7 @@ export async function searchDownloadMovie(
     parameters.set('year', String(year));
   }
 
-  const response = await fetch(`/api/downloads/tmdb/search?${parameters}`);
+  const response = await apiFetch(`/api/downloads/tmdb/search?${parameters}`);
   const payload: unknown = await response.json();
 
   if (!response.ok) {

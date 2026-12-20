@@ -1,5 +1,5 @@
 <script lang="ts" setup>
-import { computed } from 'vue';
+import { computed, ref } from 'vue';
 import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router';
 import {
   Clapperboard,
@@ -15,10 +15,24 @@ const auth = useAuthState();
 const route = useRoute();
 const router = useRouter();
 const usesPublicLayout = computed(() => Boolean(route.meta.public));
+const logoutError = ref('');
+const isSigningOut = ref(false);
 
 async function signOut(): Promise<void> {
-  await logout();
-  await router.replace('/login');
+  logoutError.value = '';
+  isSigningOut.value = true;
+
+  try {
+    await logout();
+    await router.replace('/login');
+  } catch (error) {
+    logoutError.value =
+      error instanceof Error
+        ? error.message
+        : 'Не удалось подтвердить выход. Повторите попытку.';
+  } finally {
+    isSigningOut.value = false;
+  }
 }
 </script>
 
@@ -81,7 +95,15 @@ async function signOut(): Promise<void> {
         </RouterLink>
       </nav>
       <div class="sidebar-bottom">
+        <p
+          v-if="logoutError"
+          class="logout-error"
+          role="alert"
+        >
+          {{ logoutError }}
+        </p>
         <button
+          :disabled="isSigningOut"
           class="logout-button"
           type="button"
           @click="signOut"

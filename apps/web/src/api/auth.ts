@@ -6,7 +6,9 @@ interface Credentials {
   username: string;
 }
 
-type SetupCredentials = Credentials;
+interface SetupCredentials extends Credentials {
+  setupSecret: string;
+}
 
 const state = reactive<AuthState>({
   authenticated: false,
@@ -18,6 +20,13 @@ function applyAuthState(authState: AuthState): void {
   state.setupRequired = authState.setupRequired;
   state.csrfToken = authState.csrfToken;
   state.user = authState.user;
+}
+
+export function clearAuthState(): void {
+  state.authenticated = false;
+  state.csrfToken = undefined;
+  state.setupRequired = false;
+  state.user = undefined;
 }
 
 async function readAuthResponse(response: Response): Promise<AuthState> {
@@ -78,27 +87,65 @@ export async function setup(credentials: SetupCredentials): Promise<AuthState> {
 }
 
 export async function logout(): Promise<void> {
-  if (!state.csrfToken) {
-    throw new Error('Отсутствует защитный токен сессии.');
+  const failureMessage = 'Не удалось подтвердить выход. Повторите попытку.';
+
+  try {
+    if (!state.csrfToken) {
+      const current = await loadAuthState();
+
+      if (!current.authenticated) {
+        return;
+      }
+    }
+
+    const response = await fetch('/api/auth/logout', {
+      headers: {
+        'x-csrf-token': state.csrfToken ?? '',
+      },
+      method: 'POST',
+    });
+
+    if (response.status === 401) {
+      clearAuthState();
+
+      return;
+    }
+
+    const payload: unknown = await response.json();
+
+    if (
+      response.ok &&
+      typeof payload === 'object' &&
+      payload !== null &&
+      'success' in payload &&
+      payload.success === true
+    ) {
+      clearAuthState();
+
+      return;
+    }
+
+    if (
+      response.status === 403 &&
+      typeof payload === 'object' &&
+      payload !== null &&
+      'error' in payload &&
+      typeof payload.error === 'object' &&
+      payload.error !== null &&
+      'code' in payload.error &&
+      payload.error.code === 'CSRF_INVALID'
+    ) {
+      const current = await loadAuthState();
+
+      if (!current.authenticated) {
+        return;
+      }
+    }
+  } catch {
+    throw new Error(failureMessage);
   }
 
-  const response = await fetch('/api/auth/logout', {
-    headers: {
-      'x-csrf-token': state.csrfToken,
-    },
-    method: 'POST',
-  });
-
-  if (!response.ok) {
-    throw new Error('Не удалось завершить сессию.');
-  }
-
-  Object.assign(state, {
-    authenticated: false,
-    csrfToken: undefined,
-    setupRequired: false,
-    user: undefined,
-  });
+  throw new Error(failureMessage);
 }
 
 export function useAuthState(): Readonly<AuthState> {

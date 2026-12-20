@@ -52,9 +52,10 @@ func newSettingsTestApp(t *testing.T, configure func(*Config, *sql.DB)) *setting
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { app.Stop(); app.Drain() })
+	setupSecret := testSetupSecret(t, db)
 	setup := httptest.NewRecorder()
 	app.ServeHTTP(setup, httptest.NewRequest(http.MethodPost, "/api/auth/setup",
-		strings.NewReader(`{"username":"admin","password":"testing-password"}`)))
+		strings.NewReader(`{"username":"admin","password":"testing-password","setupSecret":"`+setupSecret+`"}`)))
 	if setup.Code != http.StatusOK {
 		t.Fatalf("auth setup: %d %s", setup.Code, setup.Body.String())
 	}

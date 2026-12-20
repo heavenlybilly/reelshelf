@@ -68,6 +68,21 @@ func run(args []string) error {
 				return err
 			}
 			return db.Close()
+		case "setup-secret":
+			db, err := webapp.OpenDatabase(config.Database, config.Migrations)
+			if err != nil {
+				return err
+			}
+			secret, err := webapp.GenerateSetupSecret(db)
+			closeErr := db.Close()
+			if err != nil {
+				return err
+			}
+			if closeErr != nil {
+				return closeErr
+			}
+			fmt.Println(secret)
+			return nil
 		case "backup":
 			return webapp.Backup(config.Database, os.Getenv("BACKUP_PATH"))
 		case "restore":
@@ -116,8 +131,11 @@ func serve(config webapp.Config) error {
 		db.Close()
 		return err
 	}
+	// WriteTimeout намеренно не задан: импорт и завершение раздачи могут
+	// выполняться длительное время, и штатный HTTP-запрос не должен
+	// обрываться по общему короткому таймауту.
 	server := &http.Server{Addr: config.Address, Handler: app, ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 1 << 20}
+		ReadTimeout: 60 * time.Second, IdleTimeout: 120 * time.Second, MaxHeaderBytes: 1 << 20}
 	result := make(chan error, 1)
 	go func() { result <- server.ListenAndServe() }()
 	slog.Info("Reel Shelf HTTP server starting", "address", config.Address)

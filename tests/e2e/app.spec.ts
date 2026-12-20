@@ -1,5 +1,7 @@
 import { test, expect } from '@playwright/test';
 
+const setupSecret =
+  process.env.E2E_SETUP_SECRET ?? 'e2e-setup-secret-value-2026';
 const credentials = {
   password: 'e2e secure password value',
   username: 'admin',
@@ -19,7 +21,10 @@ test.beforeEach(async ({ page }, testInfo) => {
 
   if (auth.setupRequired) {
     await page.request.post('/api/auth/setup', {
-      data: credentials,
+      data: {
+        ...credentials,
+        setupSecret,
+      },
     });
   } else if (!auth.authenticated) {
     await page.request.post('/api/auth/login', {
@@ -33,6 +38,7 @@ test('initial setup creates the administrator', async ({ page }) => {
   await expect(page).toHaveURL(/\/setup$/);
   await page.getByLabel('Имя пользователя').fill(credentials.username);
   await page.getByLabel('Пароль').fill(credentials.password);
+  await page.getByLabel('Секрет первичной настройки').fill(setupSecret);
   await page
     .getByRole('button', {
       name: 'Создать администратора',
@@ -123,12 +129,22 @@ test('library fits desktop and mobile screens', async ({ page }) => {
   await expect(page.getByText('API доступен. SQLite работает.')).toBeVisible();
 });
 
-test('previews torrent files before starting a download', async ({ page }) => {
+test('previews torrent files and starts a download regardless of reported free space', async ({ page }) => {
   await page.route('**/api/downloads', async (route) => {
+    if (route.request().method() === 'POST') {
+      await route.fulfill({
+        json: {
+          success: true,
+        },
+        status: 201,
+      });
+
+      return;
+    }
     await route.fulfill({
       json: {
         connection: {
-          freeSpaceBytes: 4_294_967_296,
+          freeSpaceBytes: 0,
           message: 'Transmission подключён.',
           staleSince: null,
           status: 'connected',
@@ -198,6 +214,16 @@ test('previews torrent files before starting a download', async ({ page }) => {
     fullPage: true,
     path: 'test-results/download-preview.png',
   });
+  const added = page.waitForRequest(
+    (request) =>
+      request.url().endsWith('/api/downloads') && request.method() === 'POST',
+  );
+  await page
+    .getByRole('button', {
+      name: 'Начать загрузку',
+    })
+    .click();
+  await added;
 });
 
 test('shows one state when the queue fails', async ({ page }) => {
@@ -470,6 +496,32 @@ test('shows unavailable media alongside database health', async ({ page }) => {
   await expect(page.getByText('API доступен. SQLite работает.')).toBeVisible();
 });
 
+test('logout failure keeps the session and lets the user retry', async ({ page }) => {
+  await page.goto('/');
+  await page.route('**/api/auth/logout', async (route) => {
+    await route.fulfill({
+      json: {
+        error: {
+          code: 'INTERNAL_ERROR',
+        },
+      },
+      status: 500,
+    });
+  });
+  const logoutButton = page.getByRole('button', {
+    name: /Выйти/,
+  });
+  await logoutButton.click();
+  await expect(page.getByRole('alert')).toContainText(
+    'Не удалось подтвердить выход',
+  );
+  await expect(page).toHaveURL(/\/$/);
+  await expect(logoutButton).toBeEnabled();
+  await page.unroute('**/api/auth/logout');
+  await logoutButton.click();
+  await expect(page).toHaveURL(/\/login$/);
+});
+
 test('logout protects pages and login restores access', async ({ page }) => {
   await page.goto('/');
   await page
@@ -497,4 +549,39 @@ test('logout protects pages and login restores access', async ({ page }) => {
       exact: true,
     }),
   ).toBeVisible();
+});
+
+test('two tabs share the session and CSRF token across reloads', async ({
+  context,
+  page,
+}) => {
+  const status = await page.request.get('/api/auth/status');
+  const headers = status.headers();
+  expect(headers['content-security-policy']).toContain("default-src 'self'");
+  expect(headers['x-content-type-options']).toBe('nosniff');
+  expect(headers['x-frame-options']).toBe('DENY');
+  await page.goto('/');
+  await expect(
+    page.getByRole('heading', {
+      exact: true,
+      name: 'Библиотека',
+    }),
+  ).toBeVisible();
+  const second = await context.newPage();
+  await second.goto('/history');
+  await expect(
+    second.getByRole('heading', {
+      exact: true,
+      name: 'История',
+    }),
+  ).toBeVisible();
+  await page.reload();
+  await second.reload();
+  await expect(
+    second.getByRole('heading', {
+      exact: true,
+      name: 'История',
+    }),
+  ).toBeVisible();
+  await second.close();
 });

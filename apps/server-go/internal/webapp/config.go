@@ -26,6 +26,39 @@ type Config struct {
 	TMDBToken, TMDBLanguage                     string
 	TMDBTimeout                                 time.Duration
 	LogLevel                                    string
+	TrustedProxies                              string
+	SetupSecret                                 string
+}
+
+func parseTrustedProxies(value string) ([]*net.IPNet, error) {
+	var networks []*net.IPNet
+	for _, raw := range strings.FieldsFunc(value, func(r rune) bool {
+		return r == ',' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
+	}) {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			continue
+		}
+		if strings.Contains(entry, "/") {
+			_, network, err := net.ParseCIDR(entry)
+			if err != nil {
+				return nil, fmt.Errorf("некорректное значение TRUSTED_PROXIES")
+			}
+			networks = append(networks, network)
+			continue
+		}
+		ip := net.ParseIP(entry)
+		if ip == nil {
+			return nil, fmt.Errorf("некорректное значение TRUSTED_PROXIES")
+		}
+		if ip4 := ip.To4(); ip4 != nil {
+			ip = ip4
+			networks = append(networks, &net.IPNet{IP: ip, Mask: net.CIDRMask(32, 32)})
+		} else {
+			networks = append(networks, &net.IPNet{IP: ip, Mask: net.CIDRMask(128, 128)})
+		}
+	}
+	return networks, nil
 }
 
 func ReadConfig(root string) (Config, error) {
@@ -96,6 +129,10 @@ func ReadConfig(root string) (Config, error) {
 	if !regexp.MustCompile(`^[a-z]{2}-[A-Z]{2}$`).MatchString(language) {
 		return Config{}, fmt.Errorf("некорректное значение TMDB_LANGUAGE")
 	}
+	trustedProxies := value("TRUSTED_PROXIES", "")
+	if _, err := parseTrustedProxies(trustedProxies); err != nil {
+		return Config{}, err
+	}
 
 	return Config{
 		Root: root, LogLevel: logLevel, Address: net.JoinHostPort(host, strconv.Itoa(values["PORT"])), Database: database,
@@ -106,6 +143,7 @@ func ReadConfig(root string) (Config, error) {
 			Password: value("TRANSMISSION_PASSWORD", ""), TimeoutMs: values["TRANSMISSION_TIMEOUT_MS"]},
 		MediaMount: mediaMount, DownloadsMount: downloadsMount,
 		TMDBToken: value("TMDB_API_TOKEN", ""), TMDBLanguage: language,
-		TMDBTimeout: time.Duration(values["TMDB_TIMEOUT_MS"]) * time.Millisecond,
+		TMDBTimeout:    time.Duration(values["TMDB_TIMEOUT_MS"]) * time.Millisecond,
+		TrustedProxies: trustedProxies, SetupSecret: value("SETUP_SECRET", ""),
 	}, nil
 }

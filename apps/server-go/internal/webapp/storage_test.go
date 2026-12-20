@@ -139,9 +139,10 @@ func TestSettingsAPIRejectsPathOutsideMandatoryMount(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { app.Stop(); app.Drain() }()
+	setupSecret := testSetupSecret(t, db)
 	setup := httptest.NewRecorder()
 	app.ServeHTTP(setup, httptest.NewRequest(http.MethodPost, "/api/auth/setup",
-		strings.NewReader(`{"username":"admin","password":"testing-password"}`)))
+		strings.NewReader(`{"username":"admin","password":"testing-password","setupSecret":"`+setupSecret+`"}`)))
 	if setup.Code != 200 {
 		t.Fatalf("setup: %d %s", setup.Code, setup.Body.String())
 	}

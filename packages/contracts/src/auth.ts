@@ -15,19 +15,32 @@ export const AuthStateSchema = Type.Object({
 });
 export type AuthState = Static<typeof AuthStateSchema>;
 
+const AuthUsernameSchema = Type.String({
+  maxLength: 64,
+  minLength: 3,
+  pattern: '^[a-zA-Z0-9._-]+$',
+});
+
 export const AuthCredentialsSchema = Type.Object({
-  username: Type.String({
-    minLength: 3,
-    maxLength: 64,
-    pattern: '^[a-zA-Z0-9._-]+$',
-  }),
   password: Type.String({
+    maxLength: 4096,
     minLength: 1,
   }),
+  username: AuthUsernameSchema,
 });
 export type AuthCredentials = Static<typeof AuthCredentialsSchema>;
 
-export const AuthSetupSchema = AuthCredentialsSchema;
+export const AuthSetupSchema = Type.Object({
+  password: Type.String({
+    maxLength: 1024,
+    minLength: 12,
+  }),
+  setupSecret: Type.String({
+    maxLength: 4096,
+    minLength: 1,
+  }),
+  username: AuthUsernameSchema,
+});
 export type AuthSetup = Static<typeof AuthSetupSchema>;
 
 export function isAuthState(payload: unknown): payload is AuthState {

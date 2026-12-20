@@ -10,6 +10,7 @@ const route = useRoute();
 const router = useRouter();
 const username = ref('admin');
 const password = ref('');
+const setupSecret = ref('');
 const error = ref('');
 const isSubmitting = ref(false);
 const isSetup = computed(() => route.name === 'setup');
@@ -39,6 +40,7 @@ async function submit(): Promise<void> {
     if (isSetup.value) {
       await setup({
         password: password.value,
+        setupSecret: setupSecret.value,
         username: username.value,
       });
     } else {
@@ -109,10 +111,28 @@ async function submit(): Promise<void> {
           id="password"
           v-model="password"
           :autocomplete="isSetup ? 'new-password' : 'current-password'"
+          :minlength="isSetup ? 12 : undefined"
+          :maxlength="isSetup ? 1024 : 4096"
           name="password"
           required
           type="password"
         />
+        <template v-if="isSetup">
+          <label for="setup-secret">Секрет первичной настройки</label>
+          <input
+            id="setup-secret"
+            v-model.trim="setupSecret"
+            autocomplete="off"
+            maxlength="4096"
+            name="setupSecret"
+            required
+            type="text"
+          />
+          <p class="auth-description">
+            Выполните на сервере команду reelshelf setup-secret и введите
+            полученный одноразовый секрет.
+          </p>
+        </template>
         <p
           v-if="error"
           class="form-error"
