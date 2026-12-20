@@ -151,6 +151,8 @@ func HasPendingOperations(ctx context.Context, db *sql.DB) (bool, error) {
  */
 func operationHistoryRoots(kind string) (RootKind, RootKind) {
 	switch kind {
+	case "torrent_remove":
+		return RootDownloads, RootDownloads
 	case "rename", "trash", "restore", "delete":
 		return RootMedia, RootMedia
 	case "import":

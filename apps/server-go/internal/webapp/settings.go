@@ -221,6 +221,11 @@ func (s *Server) validatePathChangeData(tx *sql.Tx, media bool) error {
 		}
 	}
 	if !media {
+		var activeTasks int
+		if err := tx.QueryRow(`SELECT count(*) FROM torrent_tasks WHERE removed_at IS NULL`).Scan(&activeTasks); err != nil {
+			return err
+		}
+		activeJobs += activeTasks
 		var downloadedFiles, downloadLinks int
 		if err := tx.QueryRow("SELECT count(*) FROM downloaded_files").Scan(&downloadedFiles); err != nil {
 			return err

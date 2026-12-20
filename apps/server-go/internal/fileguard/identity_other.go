@@ -17,3 +17,5 @@ func FileIdentity(info os.FileInfo) (string, error) {
 func physicalIdentityKey(os.FileInfo) string {
 	return ""
 }
+
+func SinglePhysicalLink(os.FileInfo) bool { return false }

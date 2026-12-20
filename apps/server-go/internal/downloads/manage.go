@@ -65,6 +65,9 @@ func (s *Service) Add(ctx context.Context, input AddDownload) (_ Object, err err
 	if err := s.checkDownloadsStorage(paths.downloads); err != nil {
 		return nil, err
 	}
+	if err := s.rejectIndependentTask(input.Hash); err != nil {
+		return nil, err
+	}
 	status, pending, exists, err := s.jobState(input.Hash)
 	if err != nil {
 		return nil, err
@@ -468,6 +471,9 @@ func (s *Service) Control(ctx context.Context, action, hash string) (err error) 
 	defer func() { err = mapFileError(err) }()
 	unlock := s.lockJob(hash)
 	defer unlock()
+	if err := s.rejectIndependentTask(hash); err != nil {
+		return err
+	}
 	switch action {
 	case "start":
 		var status string
@@ -485,11 +491,27 @@ func (s *Service) Control(ctx context.Context, action, hash string) (err error) 
 			_, err = s.resumeAddLocked(ctx, hash, nil)
 			return err
 		}
+		release, err := s.acquireGate(ctx)
+		if err != nil {
+			return err
+		}
+		defer release()
+		if err = s.rejectIndependentTask(hash); err != nil {
+			return err
+		}
 		if err := s.checkTorrentStartStorage(ctx, hash, status); err != nil {
 			return err
 		}
 		return s.Client.Action(ctx, action, hash, false)
 	case "stop", "verify", "reannounce", "remove":
+		release, err := s.acquireGate(ctx)
+		if err != nil {
+			return err
+		}
+		defer release()
+		if err = s.rejectIndependentTask(hash); err != nil {
+			return err
+		}
 		return s.Client.Action(ctx, action, hash, false)
 	case "move-and-seed":
 		return s.Import(ctx, hash, true)

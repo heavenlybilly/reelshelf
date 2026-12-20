@@ -15,7 +15,7 @@ var torrentFields = []string{
 
 var safetyTorrentFields = []string{
 	"added_date", "download_dir", "error", "error_string", "file_stats", "files",
-	"hash_string", "labels", "left_until_done", "name", "percent_done", "status", "total_size",
+	"hash_string", "id", "labels", "left_until_done", "name", "percent_done", "status", "total_size", "rate_download", "rate_upload",
 }
 
 var transmissionStates = []string{
@@ -227,8 +227,14 @@ func (c *Client) ReadSafetyTorrents(ctx context.Context) ([]SafetyTorrent, error
 		if labels == nil {
 			labels = []string{}
 		}
+		addedAt, _ := requiredNonNegativeInteger(row, "added_date", "addedDate")
+		rpcID, _ := requiredNonNegativeInteger(row, "id")
+		downloadRate, _ := requiredNonNegativeInteger(row, "rate_download", "rateDownload")
+		uploadRate, _ := requiredNonNegativeInteger(row, "rate_upload", "rateUpload")
 		torrents = append(torrents, SafetyTorrent{
-			AddedAt:            int64(max(0, number(row, "added_date", "addedDate"))),
+			RPCID:        rpcID,
+			DownloadRate: downloadRate, UploadRate: uploadRate,
+			AddedAt:            addedAt,
 			DownloadDir:        downloadDir,
 			Error:              int(errorCode),
 			ErrorString:        errorString,

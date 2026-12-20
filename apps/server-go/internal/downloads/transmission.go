@@ -102,6 +102,9 @@ type SafetyTorrentFile struct {
 }
 
 type SafetyTorrent struct {
+	RPCID              int64
+	DownloadRate       int64
+	UploadRate         int64
 	AddedAt            int64
 	DownloadDir        string
 	Error              int

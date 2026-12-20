@@ -6,3 +6,4 @@ export * from './health.js';
 export * from './operations.js';
 export * from './library/index.js';
 export * from './settings.js';
+export * from './torrents.js';

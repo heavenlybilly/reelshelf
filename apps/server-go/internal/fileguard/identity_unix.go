@@ -30,3 +30,9 @@ func physicalIdentityKey(info os.FileInfo) string {
 	}
 	return fmt.Sprintf("%d:%d", uint64(stat.Dev), uint64(stat.Ino))
 }
+
+// SinglePhysicalLink rejects deletion of files with additional hard links.
+func SinglePhysicalLink(info os.FileInfo) bool {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && stat.Nlink == 1
+}

@@ -25,6 +25,7 @@ import (
 	"reelshelf/server/internal/fileguard"
 	"reelshelf/server/internal/library"
 	"reelshelf/server/internal/storage"
+	"reelshelf/server/internal/torrents"
 )
 
 type object = map[string]any
@@ -41,6 +42,7 @@ type Server struct {
 	db              *sql.DB
 	library         *library.Service
 	downloaded      *downloadedfiles.Service
+	torrents        *torrents.Service
 	transmission    *downloads.Service
 	storage         *storage.Guard
 	tmdb            *metadata
@@ -177,6 +179,10 @@ func New(config Config, db *sql.DB) (*Server, error) {
 		cancel()
 		s.background.Wait()
 		return nil, err
+	}
+	if s.transmission != nil {
+		s.torrents = &torrents.Service{DB: db, RPC: s.transmission.Client, Storage: guard, Gate: s.library.Gate(), Scan: func() error { return s.downloaded.WaitForScan("manual") }}
+		s.background.Go(func() { s.torrents.Watch(ctx) })
 	}
 	s.background.Go(func() { s.library.Schedule(time.Duration(settings.ScanIntervalSeconds) * time.Second) })
 	s.background.Go(func() {
@@ -439,6 +445,7 @@ func (s *Server) registerRoutes() {
 	})
 	s.registerLibrary()
 	s.registerDownloads()
+	s.registerTorrents()
 	s.registerDownloadedFiles()
 	s.mux.HandleFunc("/", s.static)
 }

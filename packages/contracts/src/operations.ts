@@ -16,11 +16,13 @@ export const OperationHistoryItemSchema = Type.Object({
   title: Type.String(),
   type: Type.Union([
     Type.Literal('scan'),
+    Type.Literal('download_scan'),
     Type.Literal('import'),
     Type.Literal('rename'),
     Type.Literal('trash'),
     Type.Literal('restore'),
     Type.Literal('delete'),
+    Type.Literal('torrent_remove'),
   ]),
 });
 

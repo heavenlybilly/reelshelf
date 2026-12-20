@@ -27,6 +27,7 @@ type rpcTestFile struct {
 }
 
 type rpcTestTorrent struct {
+	id          int64
 	hash        string
 	name        string
 	downloadDir string
@@ -73,6 +74,7 @@ var modernMethods = map[string]bool{
 }
 
 var legacyFields = map[string]bool{
+	"id":           true,
 	"activityDate": true, "addedDate": true, "downloadDir": true, "downloadedEver": true,
 	"eta": true, "hashString": true, "labels": true, "isStalled": true, "leftUntilDone": true,
 	"name": true, "peersConnected": true, "peersSendingToUs": true, "percentDone": true,
@@ -82,6 +84,7 @@ var legacyFields = map[string]bool{
 }
 
 var modernFields = map[string]bool{
+	"id":            true,
 	"activity_date": true, "added_date": true, "download_dir": true, "downloaded_ever": true,
 	"eta": true, "hash_string": true, "labels": true, "is_stalled": true, "left_until_done": true,
 	"name": true, "peers_connected": true, "peers_sending_to_us": true, "percent_done": true,
@@ -291,7 +294,7 @@ func (s *rpcTestServer) dispatch(method string, args map[string]any) Object {
 		rows := []any{}
 		for hash, torrent := range s.torrents {
 			if byID {
-				if len(ids) == 0 || ids[0] != hash {
+				if len(ids) == 0 || (ids[0] != hash && ids[0] != float64(torrent.id)) {
 					continue
 				}
 			}
@@ -313,7 +316,7 @@ func (s *rpcTestServer) dispatch(method string, args map[string]any) Object {
 			dirKey = "download_dir"
 		}
 		dir, _ := args[dirKey].(string)
-		torrent := &rpcTestTorrent{hash: preview.Hash, name: "Film (2016)", downloadDir: dir}
+		torrent := &rpcTestTorrent{id: int64(len(s.torrents) + 1), hash: preview.Hash, name: "Film (2016)", downloadDir: dir}
 		for _, file := range preview.Files {
 			torrent.files = append(torrent.files, rpcTestFile{name: file.Name, length: file.Size, wanted: true})
 		}
@@ -326,7 +329,7 @@ func (s *rpcTestServer) dispatch(method string, args map[string]any) Object {
 	case "torrent-set", "torrent_set":
 		ids, _ := args["ids"].([]any)
 		for _, raw := range ids {
-			torrent := s.torrents[raw.(string)]
+			torrent := s.lookupRPC(raw)
 			if torrent == nil {
 				continue
 			}
@@ -350,7 +353,7 @@ func (s *rpcTestServer) dispatch(method string, args map[string]any) Object {
 		path, _ := args["path"].(string)
 		name, _ := args["name"].(string)
 		for _, raw := range ids {
-			torrent := s.torrents[raw.(string)]
+			torrent := s.lookupRPC(raw)
 			if torrent == nil {
 				continue
 			}
@@ -365,7 +368,7 @@ func (s *rpcTestServer) dispatch(method string, args map[string]any) Object {
 		ids, _ := args["ids"].([]any)
 		location, _ := args["location"].(string)
 		for _, raw := range ids {
-			if torrent := s.torrents[raw.(string)]; torrent != nil {
+			if torrent := s.lookupRPC(raw); torrent != nil {
 				torrent.downloadDir = location
 			}
 		}
@@ -373,7 +376,7 @@ func (s *rpcTestServer) dispatch(method string, args map[string]any) Object {
 	case "torrent-start", "torrent_start":
 		ids, _ := args["ids"].([]any)
 		for _, raw := range ids {
-			if torrent := s.torrents[raw.(string)]; torrent != nil {
+			if torrent := s.lookupRPC(raw); torrent != nil {
 				torrent.started = true
 			}
 		}
@@ -381,7 +384,7 @@ func (s *rpcTestServer) dispatch(method string, args map[string]any) Object {
 	case "torrent-stop", "torrent_stop":
 		ids, _ := args["ids"].([]any)
 		for _, raw := range ids {
-			if torrent := s.torrents[raw.(string)]; torrent != nil {
+			if torrent := s.lookupRPC(raw); torrent != nil {
 				torrent.started = false
 			}
 		}
@@ -389,7 +392,9 @@ func (s *rpcTestServer) dispatch(method string, args map[string]any) Object {
 	case "torrent-remove", "torrent_remove":
 		ids, _ := args["ids"].([]any)
 		for _, raw := range ids {
-			delete(s.torrents, raw.(string))
+			if torrent := s.lookupRPC(raw); torrent != nil {
+				delete(s.torrents, torrent.hash)
+			}
 		}
 		return Object{}
 	case "torrent-verify", "torrent_verify", "torrent-reannounce", "torrent_reannounce":
@@ -397,6 +402,20 @@ func (s *rpcTestServer) dispatch(method string, args map[string]any) Object {
 	}
 	_ = base
 	return Object{}
+}
+
+func (s *rpcTestServer) lookupRPC(raw any) *rpcTestTorrent {
+	switch id := raw.(type) {
+	case string:
+		return s.torrents[id]
+	case float64:
+		for _, torrent := range s.torrents {
+			if float64(torrent.id) == id {
+				return torrent
+			}
+		}
+	}
+	return nil
 }
 
 func (s *rpcTestServer) torrentInfo(torrent *rpcTestTorrent) Object {
@@ -443,7 +462,7 @@ func (s *rpcTestServer) torrentRow(torrent *rpcTestTorrent) Object {
 	}
 	if s.modern {
 		return Object{
-			"activity_date": 1, "added_date": 1, "download_dir": torrent.downloadDir,
+			"id": torrent.id, "activity_date": 1, "added_date": 1, "download_dir": torrent.downloadDir,
 			"downloaded_ever": total, "eta": 0, "hash_string": torrent.hash, "labels": labels,
 			"is_stalled": false, "left_until_done": 0, "name": torrent.name,
 			"peers_connected": 0, "peers_sending_to_us": 0, "percent_done": progress,
@@ -453,7 +472,7 @@ func (s *rpcTestServer) torrentRow(torrent *rpcTestTorrent) Object {
 		}
 	}
 	return Object{
-		"activityDate": 1, "addedDate": 1, "downloadDir": torrent.downloadDir,
+		"id": torrent.id, "activityDate": 1, "addedDate": 1, "downloadDir": torrent.downloadDir,
 		"downloadedEver": total, "eta": 0, "hashString": torrent.hash, "labels": labels,
 		"isStalled": false, "leftUntilDone": 0, "name": torrent.name,
 		"peersConnected": 0, "peersSendingToUs": 0, "percentDone": progress,
@@ -813,3 +832,41 @@ func TestWatcherOnlyAcceptsFullyDownloadedFiles(t *testing.T) {
 
 // Keep the timeout helper imported in case race tests adjust deadlines.
 var _ = time.Second
+
+func TestIndependentTaskRPCUsesNumericInstanceID(t *testing.T) {
+	for _, version := range []string{"3.0", "4.0", "4.1-beta.2", "4.1"} {
+		t.Run(version, func(t *testing.T) {
+			ctx := context.Background()
+			server := newRPCTestServer(t, version)
+			client := NewClient(Options{BaseURL: "http://transmission.invalid", TimeoutMs: 1000})
+			client.http.Transport = server
+			data, hash := makeTestTorrent(t, "film.mkv", 4)
+			if err := client.AddTaskPaused(ctx, "/downloads/task", data); err != nil {
+				t.Fatal(err)
+			}
+			snapshot, err := client.ReadSafetySnapshot(ctx)
+			if err != nil || len(snapshot.Torrents) != 1 || snapshot.Torrents[0].RPCID <= 0 {
+				t.Fatalf("snapshot %+v %v", snapshot, err)
+			}
+			id := snapshot.Torrents[0].RPCID
+			if err = client.ConfigureTask(ctx, id, "reelshelf-task-1", []int{0}, []int{}); err != nil {
+				t.Fatal(err)
+			}
+			if err = client.ActionTask(ctx, id, "start"); err != nil {
+				t.Fatal(err)
+			}
+			if !server.torrents[hash].started {
+				t.Fatal("wrong instance started")
+			}
+			if err = client.ActionTask(ctx, id, "stop"); err != nil {
+				t.Fatal(err)
+			}
+			if err = client.ActionTask(ctx, id, "remove"); err != nil {
+				t.Fatal(err)
+			}
+			if len(server.torrents) != 0 {
+				t.Fatal("torrent not removed")
+			}
+		})
+	}
+}
