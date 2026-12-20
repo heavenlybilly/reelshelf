@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"reelshelf/server/internal/storage"
 )
@@ -19,27 +20,31 @@ type StorageStatus struct {
 }
 
 type Settings struct {
-	MediaPath           *string        `json:"mediaPath"`
-	DownloadsPath       *string        `json:"downloadsPath"`
-	SchemaVersion       int            `json:"schemaVersion"`
-	Revision            int            `json:"revision"`
-	ScanIntervalSeconds int            `json:"scanIntervalSeconds"`
-	MediaStorage        *StorageStatus `json:"mediaStorage,omitempty"`
-	DownloadsStorage    *StorageStatus `json:"downloadsStorage,omitempty"`
+	MediaPath                    *string        `json:"mediaPath"`
+	DownloadsPath                *string        `json:"downloadsPath"`
+	SchemaVersion                int            `json:"schemaVersion"`
+	Revision                     int            `json:"revision"`
+	ScanIntervalSeconds          int            `json:"scanIntervalSeconds"`
+	DownloadsScanIntervalSeconds int            `json:"downloadsScanIntervalSeconds"`
+	MediaStorage                 *StorageStatus `json:"mediaStorage,omitempty"`
+	DownloadsStorage             *StorageStatus `json:"downloadsStorage,omitempty"`
 }
 
 func (s *Server) readSettings() (Settings, error) {
 	var settings Settings
-	err := s.db.QueryRow(`SELECT media_path, downloads_path, schema_version, revision, scan_interval_seconds
+	err := s.db.QueryRow(`SELECT media_path, downloads_path, schema_version, revision,
+		scan_interval_seconds, downloads_scan_interval_seconds
 		FROM app_settings WHERE id = 1`).Scan(&settings.MediaPath, &settings.DownloadsPath,
-		&settings.SchemaVersion, &settings.Revision, &settings.ScanIntervalSeconds)
+		&settings.SchemaVersion, &settings.Revision, &settings.ScanIntervalSeconds,
+		&settings.DownloadsScanIntervalSeconds)
 	if err != nil {
 		return Settings{}, err
 	}
 	if settings.SchemaVersion != 1 {
 		return Settings{}, &HTTPError{"SETTINGS_VERSION_UNSUPPORTED", "Версия настроек не поддерживается этим приложением.", 500}
 	}
-	if settings.Revision < 1 || settings.ScanIntervalSeconds < 0 || settings.ScanIntervalSeconds > 86400 {
+	if settings.Revision < 1 || settings.ScanIntervalSeconds < 0 || settings.ScanIntervalSeconds > 86400 ||
+		settings.DownloadsScanIntervalSeconds < 0 || settings.DownloadsScanIntervalSeconds > 86400 {
 		return Settings{}, &HTTPError{"SETTINGS_INVALID", "Сохранённые настройки повреждены.", 500}
 	}
 	settings.MediaStorage = s.storageState(settings.MediaPath, true)
@@ -213,6 +218,23 @@ func (s *Server) validatePathChangeData(tx *sql.Tx, media bool) error {
 			"MEDIA_PATH_NOT_EMPTY",
 			"Нельзя изменить корень хранилища: в медиатеке или корзине есть записи о файлах. Очистите корзину и удалите фильмы либо сохраните прежний путь.",
 			409,
+		}
+	}
+	if !media {
+		var downloadedFiles, downloadLinks int
+		if err := tx.QueryRow("SELECT count(*) FROM downloaded_files").Scan(&downloadedFiles); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(`SELECT count(*) FROM torrent_file_links WHERE root_kind = 'downloads'`).
+			Scan(&downloadLinks); err != nil {
+			return err
+		}
+		if downloadedFiles > 0 || downloadLinks > 0 {
+			return &HTTPError{
+				"DOWNLOADS_PATH_NOT_EMPTY",
+				"Нельзя изменить корень загрузок: индекс скачанных файлов содержит записи о файлах или ссылках. Сохраните прежний путь или очистите индекс.",
+				409,
+			}
 		}
 	}
 	if activeJobs > 0 {
@@ -396,4 +418,56 @@ func (s *Server) readiness(w http.ResponseWriter, _ *http.Request) {
 		status, code = "ready", 200
 	}
 	writeJSON(w, code, object{"status": status, "database": database, "media": check, "downloads": downloadsCheck, "shuttingDown": stopping})
+}
+
+func (s *Server) changeDownloadsScanInterval(w http.ResponseWriter, r *http.Request) (any, error) {
+	var body struct {
+		IntervalSeconds int `json:"intervalSeconds"`
+		Revision        int `json:"revision"`
+	}
+	if err := decode(w, r, &body); err != nil {
+		return nil, err
+	}
+	if body.IntervalSeconds < 0 || body.IntervalSeconds > 86400 || body.Revision < 1 {
+		return nil, invalidRequest()
+	}
+	if _, err := s.readSettings(); err != nil {
+		return nil, err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	var revision, schemaVersion int
+	if err := tx.QueryRow(`SELECT revision, schema_version FROM app_settings WHERE id = 1`).
+		Scan(&revision, &schemaVersion); err != nil {
+		return nil, err
+	}
+	if schemaVersion != 1 || revision < 1 {
+		return nil, &HTTPError{"SETTINGS_VERSION_UNSUPPORTED", "Версия настроек не поддерживается этим приложением.", 500}
+	}
+	if revision != body.Revision {
+		return nil, &HTTPError{"SETTINGS_CONFLICT", "Настройки уже изменены. Обновите данные.", 409}
+	}
+	row, err := tx.Exec(`UPDATE app_settings
+		SET downloads_scan_interval_seconds = ?, revision = revision + 1
+		WHERE id = 1 AND revision = ? AND schema_version = 1`, body.IntervalSeconds, body.Revision)
+	if err != nil {
+		return nil, err
+	}
+	count, err := row.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	if count != 1 {
+		return nil, &HTTPError{"SETTINGS_CONFLICT", "Настройки уже изменены. Обновите данные.", 409}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	if s.downloaded != nil {
+		s.downloaded.UpdateSchedule(time.Duration(body.IntervalSeconds) * time.Second)
+	}
+	return s.readSettings()
 }

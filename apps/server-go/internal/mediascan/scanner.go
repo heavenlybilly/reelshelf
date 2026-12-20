@@ -56,6 +56,12 @@ var videoExtensions = map[string]bool{
 
 const outsideRootMessage = "Путь выходит за пределы корня медиатеки."
 
+// IsVideoFile сообщает, относится ли имя файла к известным видеоформатам.
+// Проверка выполняется по расширению и используется также индексом скачанных файлов.
+func IsVideoFile(name string) bool {
+	return videoExtensions[strings.ToLower(extension(name))]
+}
+
 // Scan walks root and returns discovered files alongside recoverable filesystem
 // failures. Cancellation returns a context error and discards partial results.
 func Scan(ctx context.Context, root string) (Result, error) {

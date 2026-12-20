@@ -12,6 +12,10 @@ export const SettingsSchema = Type.Object({
     minimum: 0,
     maximum: 86400,
   }),
+  downloadsScanIntervalSeconds: Type.Integer({
+    minimum: 0,
+    maximum: 86400,
+  }),
 });
 export type Settings = Static<typeof SettingsSchema>;
 
@@ -40,3 +44,16 @@ export const DownloadsPathInputSchema = Type.Object({
   }),
 });
 export type DownloadsPathInput = Static<typeof DownloadsPathInputSchema>;
+
+export const DownloadsScanIntervalInputSchema = Type.Object({
+  intervalSeconds: Type.Integer({
+    minimum: 0,
+    maximum: 86400,
+  }),
+  revision: Type.Integer({
+    minimum: 1,
+  }),
+});
+export type DownloadsScanIntervalInput = Static<
+  typeof DownloadsScanIntervalInputSchema
+>;

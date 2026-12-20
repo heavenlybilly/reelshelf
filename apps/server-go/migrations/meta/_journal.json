@@ -141,6 +141,13 @@
       "when": 1797200006000,
       "tag": "0019_torrent_files_model",
       "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "6",
+      "when": 1797200007000,
+      "tag": "0020_downloads_scan_settings",
+      "breakpoints": true
     }
   ]
 }

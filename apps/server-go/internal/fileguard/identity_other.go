@@ -11,3 +11,9 @@ import (
 func FileIdentity(info os.FileInfo) (string, error) {
 	return fmt.Sprintf("fallback:%d:%d", info.Size(), info.ModTime().UnixNano()), nil
 }
+
+// physicalIdentityKey недоступен без Stat_t; вызывающий код сверяет объекты
+// через os.SameFile.
+func physicalIdentityKey(os.FileInfo) string {
+	return ""
+}

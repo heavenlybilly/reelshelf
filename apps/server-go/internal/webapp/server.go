@@ -20,7 +20,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"reelshelf/server/internal/downloadedfiles"
 	"reelshelf/server/internal/downloads"
+	"reelshelf/server/internal/fileguard"
 	"reelshelf/server/internal/library"
 	"reelshelf/server/internal/storage"
 )
@@ -38,6 +40,7 @@ type Server struct {
 	config          Config
 	db              *sql.DB
 	library         *library.Service
+	downloaded      *downloadedfiles.Service
 	transmission    *downloads.Service
 	storage         *storage.Guard
 	tmdb            *metadata
@@ -165,7 +168,20 @@ func New(config Config, db *sql.DB) (*Server, error) {
 		}
 		s.background.Go(func() { s.transmission.Watch(ctx) })
 	}
+	var torrentSource fileguard.TorrentSource
+	if s.transmission != nil {
+		torrentSource = s.transmission.Client
+	}
+	s.downloaded, err = downloadedfiles.New(ctx, db, torrentSource, guard, s.library.Gate())
+	if err != nil {
+		cancel()
+		s.background.Wait()
+		return nil, err
+	}
 	s.background.Go(func() { s.library.Schedule(time.Duration(settings.ScanIntervalSeconds) * time.Second) })
+	s.background.Go(func() {
+		s.downloaded.Schedule(time.Duration(settings.DownloadsScanIntervalSeconds) * time.Second)
+	})
 	s.background.Go(func() {
 		ticker := time.NewTicker(10 * time.Minute)
 		defer ticker.Stop()
@@ -189,6 +205,7 @@ func (s *Server) Stop() { s.cancel() }
 func (s *Server) Drain() {
 	s.background.Wait()
 	s.library.Drain()
+	s.downloaded.Drain()
 }
 
 type requestContextKey int
@@ -286,6 +303,7 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 	var local *HTTPError
 	var lib *library.APIError
 	var transfer *downloads.Error
+	var indexed *downloadedfiles.Error
 	switch {
 	case errors.As(err, &local):
 		public = *local
@@ -293,6 +311,8 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 		public = HTTPError{lib.Code, lib.Message, lib.Status}
 	case errors.As(err, &transfer):
 		public = HTTPError{transfer.Code, transfer.Message, transfer.Status}
+	case errors.As(err, &indexed):
+		public = HTTPError{indexed.Code, indexed.Message, indexed.Status}
 	}
 	id, _ := r.Context().Value(requestIDKey).(string)
 	if public.Status >= 500 {
@@ -407,6 +427,7 @@ func (s *Server) registerRoutes() {
 	})
 	s.route("PUT /api/settings/media-path", 200, s.changePath(true))
 	s.route("PUT /api/settings/downloads-path", 200, s.changePath(false))
+	s.route("PUT /api/settings/downloads-scan-interval", 200, s.changeDownloadsScanInterval)
 	s.route("GET /api/operations", 200, func(http.ResponseWriter, *http.Request) (any, error) {
 		var rows string
 		err := s.db.QueryRow(`SELECT json_object('operations', json_group_array(json_object(
@@ -418,5 +439,6 @@ func (s *Server) registerRoutes() {
 	})
 	s.registerLibrary()
 	s.registerDownloads()
+	s.registerDownloadedFiles()
 	s.mux.HandleFunc("/", s.static)
 }
