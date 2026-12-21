@@ -37,6 +37,9 @@ func (s *Server) registerDownloadedFiles() {
 		}
 		return s.downloaded.StatePage(r.Context(), limit, offset)
 	})
+	s.route("GET /api/downloaded-files/trash", 200, func(_ http.ResponseWriter, r *http.Request) (any, error) {
+		return s.downloaded.Trash(r.Context())
+	})
 	s.route("GET /api/downloaded-files/{id}", 200, func(_ http.ResponseWriter, r *http.Request) (any, error) {
 		id, err := positiveID(r.PathValue("id"))
 		if err != nil {
@@ -50,5 +53,83 @@ func (s *Server) registerDownloadedFiles() {
 			return nil, err
 		}
 		return object{"accepted": true, "scanId": scanID}, nil
+	})
+	s.route("POST /api/downloaded-files/{id}/rename-preview", 200, func(w http.ResponseWriter, r *http.Request) (any, error) {
+		id, err := positiveID(r.PathValue("id"))
+		if err != nil {
+			return nil, err
+		}
+		var body struct {
+			Name string `json:"name"`
+		}
+		if err := decode(w, r, &body); err != nil {
+			return nil, err
+		}
+		return s.downloaded.PreviewRename(r.Context(), id, body.Name)
+	})
+	s.route("POST /api/downloaded-files/{id}/rename", 200, func(w http.ResponseWriter, r *http.Request) (any, error) {
+		id, err := positiveID(r.PathValue("id"))
+		if err != nil {
+			return nil, err
+		}
+		var body downloadedfiles.RenameInput
+		if err := decode(w, r, &body); err != nil {
+			return nil, err
+		}
+		return s.downloaded.Rename(r.Context(), id, body)
+	})
+	s.route("POST /api/downloaded-files/{id}/trash-preview", 200, func(_ http.ResponseWriter, r *http.Request) (any, error) {
+		id, err := positiveID(r.PathValue("id"))
+		if err != nil {
+			return nil, err
+		}
+		return s.downloaded.PreviewTrash(r.Context(), id)
+	})
+	s.route("POST /api/downloaded-files/{id}/trash", 200, func(w http.ResponseWriter, r *http.Request) (any, error) {
+		id, err := positiveID(r.PathValue("id"))
+		if err != nil {
+			return nil, err
+		}
+		var body downloadedfiles.OperationConfirmation
+		if err := decode(w, r, &body); err != nil {
+			return nil, err
+		}
+		return s.downloaded.TrashFile(r.Context(), id, body)
+	})
+	s.route("POST /api/downloaded-files/{id}/restore-preview", 200, func(_ http.ResponseWriter, r *http.Request) (any, error) {
+		id, err := positiveID(r.PathValue("id"))
+		if err != nil {
+			return nil, err
+		}
+		return s.downloaded.PreviewRestore(r.Context(), id)
+	})
+	s.route("POST /api/downloaded-files/{id}/restore", 200, func(w http.ResponseWriter, r *http.Request) (any, error) {
+		id, err := positiveID(r.PathValue("id"))
+		if err != nil {
+			return nil, err
+		}
+		var body downloadedfiles.OperationConfirmation
+		if err := decode(w, r, &body); err != nil {
+			return nil, err
+		}
+		return s.downloaded.Restore(r.Context(), id, body)
+	})
+	s.route("POST /api/downloaded-files/{id}/delete-preview", 200, func(_ http.ResponseWriter, r *http.Request) (any, error) {
+		id, err := positiveID(r.PathValue("id"))
+		if err != nil {
+			return nil, err
+		}
+		return s.downloaded.PreviewDelete(r.Context(), id)
+	})
+	s.route("POST /api/downloaded-files/{id}/delete", 200, func(w http.ResponseWriter, r *http.Request) (any, error) {
+		id, err := positiveID(r.PathValue("id"))
+		if err != nil {
+			return nil, err
+		}
+		var body downloadedfiles.OperationConfirmation
+		if err := decode(w, r, &body); err != nil {
+			return nil, err
+		}
+		return s.downloaded.Delete(r.Context(), id, body)
 	})
 }

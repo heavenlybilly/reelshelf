@@ -1,6 +1,7 @@
 package webapp
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"reelshelf/server/internal/fileguard"
 	"reelshelf/server/internal/storage"
 )
 
@@ -156,6 +158,9 @@ func (s *Server) changePath(media bool) endpoint {
 			if err := s.validatePathChangeData(tx, media); err != nil {
 				return nil, err
 			}
+			if err := s.checkTransmissionRootChange(r.Context(), current.String, resolved); err != nil {
+				return nil, err
+			}
 		}
 		row, err := tx.Exec("UPDATE app_settings SET "+column+" = ?, revision = revision + 1 WHERE id = 1 AND revision = ? AND schema_version = 1", resolved, body.Revision)
 		if err != nil {
@@ -186,7 +191,8 @@ func pathChangeInProgress() error {
 func (s *Server) runningLibraryOperation() (bool, error) {
 	var kind string
 	err := s.db.QueryRow(`SELECT type FROM operation_history
-		WHERE status = 'running' OR (status = 'partial' AND phase IN ('prepared', 'db_applied'))
+		WHERE status = 'running'
+			OR (status = 'partial' AND phase IN ('prepared', 'db_applied', 'ambiguous'))
 		LIMIT 1`).Scan(&kind)
 	if err == nil {
 		return kind != "", nil
@@ -205,52 +211,121 @@ func (s *Server) runningLibraryOperation() (bool, error) {
 	return true, nil
 }
 
+/*
+ * Смена корня проверяет только данные и связи соответствующего домена.
+ * Обычные файлы медиатеки не блокируют независимую смену корня загрузок, и
+ * наоборот, если относящиеся к изменяемому корню проверки пройдены. Активные
+ * legacy-задачи и незавершённые импорты сохраняют прежние ограничения, а
+ * записи индекса/корзины и ссылки загрузок не удаляются ради смены пути.
+ */
 func (s *Server) validatePathChangeData(tx *sql.Tx, media bool) error {
-	var files, activeJobs int
-	if err := tx.QueryRow("SELECT count(*) FROM media_files").Scan(&files); err != nil {
+	var activeJobs int
+	if err := tx.QueryRow(`SELECT count(*) FROM download_jobs WHERE status NOT IN ('completed')`).
+		Scan(&activeJobs); err != nil {
 		return err
 	}
-	if err := tx.QueryRow(`SELECT count(*) FROM download_jobs WHERE status NOT IN ('completed')`).Scan(&activeJobs); err != nil {
+	var activeImports int
+	if err := tx.QueryRow(`SELECT count(*) FROM file_imports
+		WHERE state IN ('queued', 'running', 'partial', 'recovery_required')`).
+		Scan(&activeImports); err != nil {
 		return err
 	}
-	if files > 0 {
-		return &HTTPError{
-			"MEDIA_PATH_NOT_EMPTY",
-			"Нельзя изменить корень хранилища: в медиатеке или корзине есть записи о файлах. Очистите корзину и удалите фильмы либо сохраните прежний путь.",
-			409,
-		}
-	}
-	if !media {
-		var activeTasks int
-		if err := tx.QueryRow(`SELECT count(*) FROM torrent_tasks WHERE removed_at IS NULL`).Scan(&activeTasks); err != nil {
+	if media {
+		var files, mediaLinks int
+		if err := tx.QueryRow("SELECT count(*) FROM media_files").Scan(&files); err != nil {
 			return err
 		}
-		activeJobs += activeTasks
-		var downloadedFiles, downloadLinks int
-		if err := tx.QueryRow("SELECT count(*) FROM downloaded_files").Scan(&downloadedFiles); err != nil {
+		if err := countUnreleasedRootLinks(tx, "media", &mediaLinks); err != nil {
 			return err
 		}
-		if err := tx.QueryRow(`SELECT count(*) FROM torrent_file_links WHERE root_kind = 'downloads'`).
-			Scan(&downloadLinks); err != nil {
-			return err
-		}
-		if downloadedFiles > 0 || downloadLinks > 0 {
+		if files > 0 || mediaLinks > 0 {
 			return &HTTPError{
-				"DOWNLOADS_PATH_NOT_EMPTY",
-				"Нельзя изменить корень загрузок: индекс скачанных файлов содержит записи о файлах или ссылках. Сохраните прежний путь или очистите индекс.",
+				"MEDIA_PATH_NOT_EMPTY",
+				"Нельзя изменить корень хранилища: в медиатеке или корзине есть записи о файлах. Очистите корзину и удалите фильмы либо сохраните прежний путь.",
 				409,
 			}
 		}
-	}
-	if activeJobs > 0 {
-		code := "DOWNLOADS_PATH_IN_USE"
-		if media {
-			code = "MEDIA_PATH_IN_USE"
+		if activeJobs > 0 || activeImports > 0 {
+			return &HTTPError{
+				"MEDIA_PATH_IN_USE",
+				"Нельзя изменить каталог медиатеки, пока есть активные загрузки, импорт или задачи Transmission. Завершите или удалите их.",
+				409,
+			}
 		}
+		return nil
+	}
+	var activeTasks int
+	if err := tx.QueryRow(`SELECT count(*) FROM torrent_tasks
+		WHERE removed_at IS NULL AND operation_state <> 'removed'`).Scan(&activeTasks); err != nil {
+		return err
+	}
+	if activeJobs+activeTasks+activeImports > 0 {
 		return &HTTPError{
-			code,
-			"Нельзя изменить каталог, пока есть активные или незавершённые задачи загрузок и Transmission. Завершите или удалите их.",
+			"DOWNLOADS_PATH_IN_USE",
+			"Нельзя изменить каталог загрузок, пока есть активные или незавершённые задачи загрузок и Transmission. Завершите или удалите их.",
 			409,
+		}
+	}
+	var downloadedFiles, downloadLinks int
+	if err := tx.QueryRow("SELECT count(*) FROM downloaded_files").Scan(&downloadedFiles); err != nil {
+		return err
+	}
+	if err := countUnreleasedRootLinks(tx, "downloads", &downloadLinks); err != nil {
+		return err
+	}
+	if downloadedFiles > 0 || downloadLinks > 0 {
+		return &HTTPError{
+			"DOWNLOADS_PATH_NOT_EMPTY",
+			"Нельзя изменить корень загрузок: индекс скачанных файлов или корзина содержит записи о файлах или ссылках. Сохраните прежний путь или очистите индекс.",
+			409,
+		}
+	}
+	return nil
+}
+
+// Confirmed historical links attached to a removed task remain in the journal
+// but do not reserve a root. Unattached and live links stay conservative.
+func countUnreleasedRootLinks(tx *sql.Tx, kind string, count *int) error {
+	return tx.QueryRow(`SELECT count(*) FROM torrent_file_links l LEFT JOIN torrent_tasks t ON t.id=l.task_id WHERE l.root_kind=? AND (t.id IS NULL OR (t.removed_at IS NULL AND t.operation_state<>'removed'))`, kind).Scan(count)
+}
+
+// A root change must preserve external torrent references, even if they have
+// never been recorded in the local database.
+func (s *Server) checkTransmissionRootChange(ctx context.Context, current, target string) error {
+	if s.transmission == nil {
+		return nil
+	}
+	snapshot, err := s.transmission.Client.ReadSafetySnapshot(ctx)
+	blocked := func() error {
+		return &HTTPError{"STORAGE_PATH_IN_USE", "Не удалось подтвердить независимость каталога от задач Transmission.", 409}
+	}
+	if err != nil || !snapshot.IncompleteDirKnown {
+		return blocked()
+	}
+	overlaps := func(candidate string) bool {
+		if !filepath.IsAbs(candidate) {
+			return true
+		}
+		resolved := canonicalComparisonPath(candidate)
+		return pathsOverlap(resolved, target) || (current != "" && pathsOverlap(resolved, canonicalComparisonPath(current)))
+	}
+	if snapshot.IncompleteDirEnabled && overlaps(snapshot.IncompleteDir) {
+		return blocked()
+	}
+	for _, torrent := range snapshot.Torrents {
+		if !filepath.IsAbs(torrent.DownloadDir) {
+			return blocked()
+		}
+		if len(torrent.Files) == 0 && overlaps(torrent.DownloadDir) {
+			return blocked()
+		}
+		for _, file := range torrent.Files {
+			if _, err := fileguard.ValidateRelativePath(file.Name); err != nil {
+				return blocked()
+			}
+			if overlaps(filepath.Join(torrent.DownloadDir, filepath.FromSlash(file.Name))) {
+				return blocked()
+			}
 		}
 	}
 	return nil

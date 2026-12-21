@@ -211,9 +211,9 @@ func (s *usageSnapshot) loadDatabase(ctx context.Context, db *sql.DB) error {
 	return nil
 }
 
-func (s *usageSnapshot) collectDatabaseUsage(target Target, relative, identity string, collector *usageCollector) {
+func (s *usageSnapshot) collectDatabaseUsage(target Target, relative, absolute, identity string, collector *usageCollector) {
 	for _, task := range s.activeTasks {
-		if target.Root == RootDownloads && task.dir != "" && pathMatchesDirectory(relative, task.dir) {
+		if target.Root == RootDownloads && task.dir != "" && (pathMatchesDirectory(relative, task.dir) || pathMatchesDirectory(filepath.ToSlash(absolute), task.dir)) {
 			collector.link(fmt.Sprintf("torrent_task:%d:%s", task.id, task.operationState))
 		}
 	}
@@ -240,7 +240,7 @@ func (s *usageSnapshot) collectDatabaseUsage(target Target, relative, identity s
 	if target.Root == RootDownloads {
 		for _, taskFile := range s.taskFiles {
 			for _, candidate := range taskFile.paths {
-				if candidate == relative {
+				if candidate == relative || candidate == filepath.ToSlash(absolute) {
 					collector.link(fmt.Sprintf("torrent_file:%s:%d", taskFile.hash, taskFile.fileIndex))
 					break
 				}

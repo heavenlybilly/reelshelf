@@ -305,6 +305,94 @@ func TestSettingsPathChangePreservesConfirmedMountIdentity(t *testing.T) {
 	}
 }
 
+func TestSettingsPathChangeIndependentDomainsAndDownloadedTrashProtection(t *testing.T) {
+	app := newSettingsTestApp(t, nil)
+	app.putPath(true, app.media, http.StatusOK)
+	app.putPath(false, app.downloads, http.StatusOK)
+	makeDir := func(name string) string {
+		t.Helper()
+		dir := filepath.Join(app.root, name)
+		if err := os.Mkdir(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
+	// Обычные файлы медиатеки не блокируют независимую смену корня загрузок.
+	app.insertMediaFile(false)
+	app.putPath(false, makeDir("downloads-independent"), http.StatusOK)
+	expectSettingsCode(t, app.putPath(true, makeDir("media-blocked"), http.StatusConflict),
+		"MEDIA_PATH_NOT_EMPTY")
+	if _, err := app.db.Exec("DELETE FROM media_files"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Записи скачанных файлов (включая корзину) не блокируют медиатеку,
+	// но сохраняют запрет смены собственного корня загрузок.
+	if _, err := app.db.Exec(`INSERT INTO downloaded_files
+		(relative_path, file_type, size_bytes, modified_at, first_seen_at, last_seen_at,
+		availability_state, updated_at)
+		VALUES ('Film/a.mkv', 'video', 5, 1, 1, 1, 'present', 1)`); err != nil {
+		t.Fatal(err)
+	}
+	app.putPath(true, makeDir("media-independent"), http.StatusOK)
+	downloadsBlocked := makeDir("downloads-blocked")
+	expectSettingsCode(t, app.putPath(false, downloadsBlocked, http.StatusConflict),
+		"DOWNLOADS_PATH_NOT_EMPTY")
+	if _, err := app.db.Exec("DELETE FROM downloaded_files"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.db.Exec(`INSERT INTO downloaded_files
+		(relative_path, original_relative_path, trash_relative_path, trashed_at,
+		availability_state, modified_at, first_seen_at, last_seen_at, updated_at)
+		VALUES ('.reelshelf-trash/1-v1/a.mkv', 'Film/a.mkv', '.reelshelf-trash/1-v1/a.mkv',
+		2, 'trashed', 1, 1, 1, 2)`); err != nil {
+		t.Fatal(err)
+	}
+	expectSettingsCode(t, app.putPath(false, downloadsBlocked, http.StatusConflict),
+		"DOWNLOADS_PATH_NOT_EMPTY")
+	if _, err := app.db.Exec("DELETE FROM downloaded_files"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.db.Exec(`INSERT INTO torrent_file_links
+		(info_hash, relative_path, root_kind, observed_at)
+		VALUES (?, 'Film/a.mkv', 'downloads', 1)`, strings.Repeat("a", 40)); err != nil {
+		t.Fatal(err)
+	}
+	expectSettingsCode(t, app.putPath(false, downloadsBlocked, http.StatusConflict),
+		"DOWNLOADS_PATH_NOT_EMPTY")
+	if _, err := app.db.Exec("DELETE FROM torrent_file_links"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Активная torrent-задача блокирует загрузки, но не независимую медиатеку.
+	if _, err := app.db.Exec(`INSERT INTO torrent_tasks
+		(info_hash, name, download_dir, added_at, updated_at)
+		VALUES (?, 'Film', ?, 1, 1)`, strings.Repeat("b", 40), app.root); err != nil {
+		t.Fatal(err)
+	}
+	expectSettingsCode(t, app.putPath(false, downloadsBlocked, http.StatusConflict),
+		"DOWNLOADS_PATH_IN_USE")
+	app.putPath(true, makeDir("media-independent-2"), http.StatusOK)
+	if _, err := app.db.Exec("DELETE FROM torrent_tasks"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Незавершённое намерение скачанного файла блокирует смену корня.
+	if _, err := app.db.Exec(`INSERT INTO operation_history
+		(type, title, status, created_at, phase, downloaded_file_id, root_kind, source_path)
+		VALUES ('downloaded_rename', 'Переименование', 'partial', 1, 'ambiguous',
+		1, 'downloads', 'Film/a.mkv')`); err != nil {
+		t.Fatal(err)
+	}
+	expectSettingsCode(t, app.putPath(false, downloadsBlocked, http.StatusConflict),
+		"OPERATION_IN_PROGRESS")
+	if _, err := app.db.Exec("DELETE FROM operation_history"); err != nil {
+		t.Fatal(err)
+	}
+	app.putPath(false, makeDir("downloads-final"), http.StatusOK)
+}
+
 func TestSettingsPathChangeRejectsUnwritableAndSymlinkedOverlap(t *testing.T) {
 	app := newSettingsTestApp(t, nil)
 	app.putPath(true, app.media, http.StatusOK)
@@ -319,4 +407,38 @@ func TestSettingsPathChangeRejectsUnwritableAndSymlinkedOverlap(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chmod(locked, 0755) })
 	result := app.putPath(true, locked, http.StatusBadRequest)
 	expectSettingsCode(t, result, "MEDIA_ACCESS_DENIED")
+}
+
+func TestStage5SettingsKeepsHistoricalLinksAndBlocksLiveMediaLinks(t *testing.T) {
+	app := newSettingsTestApp(t, nil)
+	app.putPath(true, app.media, http.StatusOK)
+	app.putPath(false, app.downloads, http.StatusOK)
+	result, err := app.db.Exec(`INSERT INTO torrent_tasks(info_hash,name,download_dir,added_at,updated_at,removed_at,operation_state) VALUES(?,'Old',?,1,1,2,'removed')`, strings.Repeat("d", 40), app.downloads)
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskID, err := result.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = app.db.Exec(`INSERT INTO torrent_file_links(task_id,info_hash,relative_path,root_kind,observed_at,confidence) VALUES(?,?,'old.mkv','downloads',1,'confirmed')`, taskID, strings.Repeat("d", 40)); err != nil {
+		t.Fatal(err)
+	}
+	next := filepath.Join(app.root, "new-downloads")
+	if err = os.Mkdir(next, 0755); err != nil {
+		t.Fatal(err)
+	}
+	app.putPath(false, next, http.StatusOK)
+	var count int
+	if err = app.db.QueryRow(`SELECT count(*) FROM torrent_file_links WHERE task_id=?`, taskID).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("history lost: %d %v", count, err)
+	}
+	if _, err = app.db.Exec(`INSERT INTO torrent_file_links(info_hash,relative_path,root_kind,observed_at,confidence) VALUES(?,'active.mkv','media',1,'ambiguous')`, strings.Repeat("e", 40)); err != nil {
+		t.Fatal(err)
+	}
+	nextMedia := filepath.Join(app.root, "new-media")
+	if err = os.Mkdir(nextMedia, 0755); err != nil {
+		t.Fatal(err)
+	}
+	expectSettingsCode(t, app.putPath(true, nextMedia, http.StatusConflict), "MEDIA_PATH_NOT_EMPTY")
 }

@@ -162,6 +162,68 @@ func TestMigrationFixesDownloadJobMediaFileForeignKey(t *testing.T) {
 	}
 }
 
+func TestDownloadedFileOperationMigrationIsAdditive(t *testing.T) {
+	migrations := "../../migrations"
+	old := filepath.Join(t.TempDir(), "migrations-old")
+	copyMigrationsThrough(t, migrations, old, 21)
+	path := filepath.Join(t.TempDir(), "history.sqlite")
+	db, err := OpenDatabase(path, old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO operation_history
+		(type, title, target, status, created_at, phase, media_file_id, source_path, target_path)
+		VALUES ('rename', 'Переименование фильма', '1', 'completed', 100, 'db_applied',
+		7, 'Old/a.mkv', 'New/a.mkv')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = OpenDatabase(path, migrations)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var operationType, status, phase, source, target string
+	var mediaID int64
+	if err := db.QueryRow(`SELECT type, status, phase, media_file_id, source_path, target_path
+		FROM operation_history WHERE title = 'Переименование фильма'`).
+		Scan(&operationType, &status, &phase, &mediaID, &source, &target); err != nil {
+		t.Fatal(err)
+	}
+	if operationType != "rename" || status != "completed" || phase != "db_applied" ||
+		mediaID != 7 || source != "Old/a.mkv" || target != "New/a.mkv" {
+		t.Fatalf("existing history changed: %s %s %s %d %s %s",
+			operationType, status, phase, mediaID, source, target)
+	}
+	columns := map[string]bool{}
+	rows, err := db.Query(`PRAGMA table_info(operation_history)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, columnType string
+		var defaultValue sql.NullString
+		if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &pk); err != nil {
+			t.Fatal(err)
+		}
+		columns[name] = true
+	}
+	rows.Close()
+	for _, column := range []string{"downloaded_file_id", "root_kind", "expected_version", "root_identity"} {
+		if !columns[column] {
+			t.Fatalf("migration did not add %s", column)
+		}
+	}
+	var indexName string
+	if err := db.QueryRow(`SELECT name FROM sqlite_master WHERE type = 'index'
+		AND name = 'operation_history_downloaded_file_idx'`).Scan(&indexName); err != nil {
+		t.Fatalf("downloaded file operation index missing: %v", err)
+	}
+}
+
 func TestFreshDatabaseUsesSetNullForeignKey(t *testing.T) {
 	db, err := OpenDatabase(filepath.Join(t.TempDir(), "fresh.sqlite"), "../../migrations")
 	if err != nil {

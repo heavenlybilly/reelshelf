@@ -53,6 +53,18 @@ func (r *UsageReader) readSnapshot() (*usageSnapshot, error) {
 }
 
 func (r *UsageReader) Inspect(target Target) (UsageResult, error) {
+	return r.inspect(target, false, 0)
+}
+
+// InspectOperationPath checks an existing source or a prospective destination.
+// A missing destination has no physical identity, but its path can still be
+// reserved by a torrent, owner marker or another operation. The caller may
+// exclude its own persisted operation_history intent during recovery.
+func (r *UsageReader) InspectOperationPath(target Target, allowMissing bool, ownOperationID int64) (UsageResult, error) {
+	return r.inspect(target, allowMissing, ownOperationID)
+}
+
+func (r *UsageReader) inspect(target Target, allowMissing bool, ownOperationID int64) (UsageResult, error) {
 	if !target.Root.Valid() {
 		return UsageResult{}, fmt.Errorf("%w: unknown root %q", ErrRootNotConfigured, target.Root)
 	}
@@ -69,24 +81,28 @@ func (r *UsageReader) Inspect(target Target) (UsageResult, error) {
 		return UsageResult{}, err
 	}
 	info, statErr := os.Lstat(absolutePath)
+	identity := ""
 	if statErr != nil {
-		reason := "file_unavailable"
-		if errors.Is(statErr, os.ErrNotExist) {
-			reason = "file_missing"
+		if !allowMissing || !errors.Is(statErr, os.ErrNotExist) || target.FileIdentity != "" {
+			reason := "file_unavailable"
+			if errors.Is(statErr, os.ErrNotExist) {
+				reason = "file_missing"
+			}
+			return UsageResult{State: UsageUnknown, Reasons: []string{reason}}, nil
 		}
-		return UsageResult{State: UsageUnknown, Reasons: []string{reason}}, nil
+	} else {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return UsageResult{State: UsageUnknown, Reasons: []string{"file_not_regular"}}, nil
+		}
+		actualIdentity, identityErr := FileIdentity(info)
+		if identityErr != nil {
+			return UsageResult{State: UsageUnknown, Reasons: []string{"file_identity_unavailable"}}, nil
+		}
+		if target.FileIdentity != "" && target.FileIdentity != actualIdentity {
+			return UsageResult{State: UsageUnknown, Reasons: []string{"file_identity_mismatch"}}, nil
+		}
+		identity = actualIdentity
 	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return UsageResult{State: UsageUnknown, Reasons: []string{"file_not_regular"}}, nil
-	}
-	actualIdentity, identityErr := FileIdentity(info)
-	if identityErr != nil {
-		return UsageResult{State: UsageUnknown, Reasons: []string{"file_identity_unavailable"}}, nil
-	}
-	if target.FileIdentity != "" && target.FileIdentity != actualIdentity {
-		return UsageResult{State: UsageUnknown, Reasons: []string{"file_identity_mismatch"}}, nil
-	}
-	identity := actualIdentity
 	targetInfo := info
 	downloadedFileID, err := resolveTargetDownloadedFileID(r.ctx, r.db, target, relative)
 	if err != nil {
@@ -101,6 +117,9 @@ func (r *UsageReader) Inspect(target Target) (UsageResult, error) {
 	pendingReasons := []string{}
 	recoveryRequired := false
 	for _, operation := range operations {
+		if ownOperationID > 0 && operation.Source == "operation_history" && operation.ID == ownOperationID {
+			continue
+		}
 		if !operationMatchesTarget(operation, target, relative, absolutePath, identity, downloadedFileID) {
 			continue
 		}
@@ -124,7 +143,7 @@ func (r *UsageReader) Inspect(target Target) (UsageResult, error) {
 	collector := newUsageCollector()
 	collector.activeHashes = snapshot.activeHashes
 	collector.activeTorrent = snapshot.activeTorrent
-	snapshot.collectDatabaseUsage(target, relative, identity, collector)
+	snapshot.collectDatabaseUsage(target, relative, absolutePath, identity, collector)
 	snapshot.collectHardlinkUsage(identity, targetInfo, collector)
 	if err := collectOwnerMarkerUsage(rootPath, target, relative, collector); err != nil {
 		return UsageResult{}, err

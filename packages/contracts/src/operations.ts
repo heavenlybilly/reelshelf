@@ -22,6 +22,10 @@ export const OperationHistoryItemSchema = Type.Object({
     Type.Literal('trash'),
     Type.Literal('restore'),
     Type.Literal('delete'),
+    Type.Literal('downloaded_rename'),
+    Type.Literal('downloaded_trash'),
+    Type.Literal('downloaded_restore'),
+    Type.Literal('downloaded_delete'),
     Type.Literal('torrent_remove'),
   ]),
 });

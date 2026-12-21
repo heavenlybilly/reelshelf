@@ -74,10 +74,12 @@ func loadFileRows(ctx context.Context, db *sql.DB, id int64) ([]fileRow, error) 
 
 func loadFileRowsPage(ctx context.Context, db *sql.DB, limit, offset int) ([]fileRow, int, error) {
 	var total int
-	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM downloaded_files`).Scan(&total); err != nil {
+	if err := db.QueryRowContext(ctx,
+		`SELECT count(*) FROM downloaded_files WHERE trashed_at IS NULL`).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 	rows, err := db.QueryContext(ctx, `SELECT `+fileRowColumns+` FROM downloaded_files
+		WHERE trashed_at IS NULL
 		ORDER BY relative_path COLLATE NOCASE, id LIMIT ? OFFSET ?`, limit, offset)
 	if err != nil {
 		return nil, 0, err

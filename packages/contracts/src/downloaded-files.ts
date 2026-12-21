@@ -193,6 +193,104 @@ export type DownloadedFilesScanStarted = Static<
   typeof DownloadedFilesScanStartedSchema
 >;
 
+export const DownloadedFileOperationSchema = Type.Union([
+  Type.Literal('rename'),
+  Type.Literal('trash'),
+  Type.Literal('restore'),
+  Type.Literal('delete'),
+]);
+export type DownloadedFileOperation = Static<
+  typeof DownloadedFileOperationSchema
+>;
+
+export const DownloadedFileOperationPreviewSchema = Type.Object({
+  id: Type.Integer({
+    minimum: 1,
+  }),
+  operation: DownloadedFileOperationSchema,
+  sourcePath: Type.String(),
+  targetPath: Type.Union([Type.String(), Type.Null()]),
+  expectedVersion: Type.Integer({
+    minimum: 1,
+  }),
+  fileIdentity: Type.String(),
+  rootIdentity: Type.String(),
+});
+export type DownloadedFileOperationPreview = Static<
+  typeof DownloadedFileOperationPreviewSchema
+>;
+
+export const DownloadedFileOperationConfirmationSchema = Type.Object({
+  expectedVersion: Type.Integer({
+    minimum: 1,
+  }),
+  fileIdentity: Type.String({
+    minLength: 1,
+  }),
+  rootIdentity: Type.String({
+    minLength: 1,
+  }),
+});
+export type DownloadedFileOperationConfirmation = Static<
+  typeof DownloadedFileOperationConfirmationSchema
+>;
+
+export const DownloadedFileRenameInputSchema = Type.Object({
+  name: Type.String({
+    maxLength: 255,
+    minLength: 1,
+  }),
+  expectedVersion: Type.Integer({
+    minimum: 1,
+  }),
+  fileIdentity: Type.String({
+    minLength: 1,
+  }),
+  rootIdentity: Type.String({
+    minLength: 1,
+  }),
+});
+export type DownloadedFileRenameInput = Static<
+  typeof DownloadedFileRenameInputSchema
+>;
+
+export const DownloadedFileTrashEntrySchema = Type.Object({
+  id: Type.Integer({
+    minimum: 1,
+  }),
+  originalRelativePath: Type.String(),
+  trashRelativePath: Type.String(),
+  name: Type.String(),
+  fileType: DownloadedFileTypeSchema,
+  extension: Type.String(),
+  sizeBytes: Type.Integer({
+    minimum: 0,
+  }),
+  comment: Type.Union([Type.String(), Type.Null()]),
+  completeness: DownloadedFileCompletenessSchema,
+  availability: DownloadedFileAvailabilitySchema,
+  trashedAt: Type.String(),
+  version: Type.Integer({
+    minimum: 1,
+  }),
+});
+export type DownloadedFileTrashEntry = Static<
+  typeof DownloadedFileTrashEntrySchema
+>;
+
+export const DownloadedFilesTrashSchema = Type.Object({
+  files: Type.Array(DownloadedFileTrashEntrySchema),
+});
+export type DownloadedFilesTrash = Static<typeof DownloadedFilesTrashSchema>;
+
+export const DownloadedFileDeletedSchema = Type.Object({
+  deleted: Type.Literal(true),
+  id: Type.Integer({
+    minimum: 1,
+  }),
+});
+export type DownloadedFileDeleted = Static<typeof DownloadedFileDeletedSchema>;
+
 export function isDownloadedFilesState(
   payload: unknown,
 ): payload is DownloadedFilesState {
@@ -207,4 +305,22 @@ export function isDownloadedFilesScanStarted(
   payload: unknown,
 ): payload is DownloadedFilesScanStarted {
   return Value.Check(DownloadedFilesScanStartedSchema, payload);
+}
+
+export function isDownloadedFileOperationPreview(
+  payload: unknown,
+): payload is DownloadedFileOperationPreview {
+  return Value.Check(DownloadedFileOperationPreviewSchema, payload);
+}
+
+export function isDownloadedFilesTrash(
+  payload: unknown,
+): payload is DownloadedFilesTrash {
+  return Value.Check(DownloadedFilesTrashSchema, payload);
+}
+
+export function isDownloadedFileDeleted(
+  payload: unknown,
+): payload is DownloadedFileDeleted {
+  return Value.Check(DownloadedFileDeletedSchema, payload);
 }

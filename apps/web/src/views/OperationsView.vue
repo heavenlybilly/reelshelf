@@ -18,6 +18,10 @@ let timer: ReturnType<typeof setInterval> | undefined;
 const typeLabels: Record<OperationHistoryItem['type'], string> = {
   delete: 'Удаление',
   download_scan: 'Сканирование загрузок',
+  downloaded_delete: 'Удаление из корзины загрузок',
+  downloaded_rename: 'Переименование скачанного файла',
+  downloaded_restore: 'Восстановление скачанного файла',
+  downloaded_trash: 'Корзина загрузок',
   import: 'Импорт',
   rename: 'Переименование',
   restore: 'Восстановление',

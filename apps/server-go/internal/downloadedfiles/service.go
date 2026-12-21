@@ -68,10 +68,14 @@ func New(ctx context.Context, db *sql.DB, source fileguard.TorrentSource, guard 
 		WHERE type = 'download_scan' AND status = 'running'`, now); err != nil {
 		return nil, err
 	}
-	return &Service{
+	svc := &Service{
 		DB: db, source: source, storage: guard, gate: gate, ctx: ctx,
 		scheduleWake: make(chan struct{}, 1),
-	}, nil
+	}
+	if err := svc.RecoverInterrupted(); err != nil {
+		return nil, err
+	}
+	return svc, nil
 }
 
 func (s *Service) acquireOperation() (func(), error) {
@@ -113,6 +117,10 @@ func (s *Service) start(trigger string) (*activeScan, error) {
 	}
 	release, err := s.acquireOperation()
 	if err != nil {
+		return nil, err
+	}
+	if err := s.recoverPendingLocked(true); err != nil {
+		release()
 		return nil, err
 	}
 	s.scanStartMu.Lock()

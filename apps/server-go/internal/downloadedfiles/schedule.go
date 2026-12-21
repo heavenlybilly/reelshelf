@@ -35,6 +35,8 @@ func (s *Service) scheduleDuration() time.Duration {
 // Schedule запускает фоновый планировщик до отмены контекста сервиса.
 func (s *Service) Schedule(interval time.Duration) {
 	s.setScheduleInterval(interval)
+	recoveryTick := time.NewTicker(30 * time.Second)
+	defer recoveryTick.Stop()
 	select {
 	case <-s.scheduleWake:
 	default:
@@ -47,30 +49,39 @@ func (s *Service) Schedule(interval time.Duration) {
 			timer = time.NewTimer(delay)
 			tick = timer.C
 		}
-		select {
-		case <-s.ctx.Done():
-			if timer != nil {
-				timer.Stop()
-			}
-			return
-		case <-s.scheduleWake:
-			if timer != nil {
-				timer.Stop()
-			}
-		case <-tick:
-			if timer != nil {
-				timer.Stop()
-			}
-			if s.ctx.Err() != nil {
+	waitForScan:
+		for {
+			select {
+			case <-recoveryTick.C:
+				if err := s.RecoverInterrupted(); err != nil && s.ctx.Err() == nil {
+					fmt.Fprintln(os.Stderr, "downloads recovery:", err)
+				}
+			case <-s.ctx.Done():
+				if timer != nil {
+					timer.Stop()
+				}
 				return
-			}
-			if s.running() == nil {
-				if _, err := s.start("scheduled"); err != nil {
-					var public *Error
-					if !errors.As(err, &public) {
-						fmt.Fprintln(os.Stderr, "downloads scan schedule:", err)
+			case <-s.scheduleWake:
+				if timer != nil {
+					timer.Stop()
+				}
+				break waitForScan
+			case <-tick:
+				if timer != nil {
+					timer.Stop()
+				}
+				if s.ctx.Err() != nil {
+					return
+				}
+				if s.running() == nil {
+					if _, err := s.start("scheduled"); err != nil {
+						var public *Error
+						if !errors.As(err, &public) {
+							fmt.Fprintln(os.Stderr, "downloads scan schedule:", err)
+						}
 					}
 				}
+				break waitForScan
 			}
 		}
 	}

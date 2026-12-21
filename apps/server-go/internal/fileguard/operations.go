@@ -46,7 +46,7 @@ func ListPendingOperations(ctx context.Context, db *sql.DB) ([]PendingOperation,
 
 	rows, err := db.QueryContext(ctx, `SELECT id, type, status, coalesce(phase, ''),
 		coalesce(source_path, ''), coalesce(target_path, ''), coalesce(file_identity, ''),
-		coalesce(media_file_id, 0)
+		coalesce(media_file_id, 0), coalesce(downloaded_file_id, 0)
 		FROM operation_history
 		WHERE status = 'running'
 			OR (status = 'partial' AND phase IN ('prepared', 'db_applied', 'ambiguous'))
@@ -58,7 +58,8 @@ func ListPendingOperations(ctx context.Context, db *sql.DB) ([]PendingOperation,
 		var item PendingOperation
 		item.Source = "operation_history"
 		if err := rows.Scan(&item.ID, &item.Type, &item.Status, &item.Phase,
-			&item.SourcePath, &item.TargetPath, &item.FileIdentity, &item.MediaFileID); err != nil {
+			&item.SourcePath, &item.TargetPath, &item.FileIdentity, &item.MediaFileID,
+			&item.DownloadedFileID); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -151,7 +152,8 @@ func HasPendingOperations(ctx context.Context, db *sql.DB) (bool, error) {
  */
 func operationHistoryRoots(kind string) (RootKind, RootKind) {
 	switch kind {
-	case "torrent_remove":
+	case "torrent_remove",
+		"downloaded_rename", "downloaded_trash", "downloaded_restore", "downloaded_delete":
 		return RootDownloads, RootDownloads
 	case "rename", "trash", "restore", "delete":
 		return RootMedia, RootMedia
