@@ -777,3 +777,47 @@ func TestConcurrentOperationsOnSameFileSerializeThroughGate(t *testing.T) {
 		t.Fatalf("concurrent rename history: %d, %v", history, err)
 	}
 }
+
+func TestUnselectedPartProtectedUntilReleaseThenTrashOrDisappear(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, &fakeSource{}, nil)
+	part := env.writeFile(t, "Torrent/ignored.mkv.part", "partial")
+	other := env.writeFile(t, "Torrent/other.mkv.part", "partial")
+	file := testFile(0, "Torrent/ignored.mkv", 100, 7)
+	file.Wanted = false
+	env.source.set(healthySnapshot(testTorrent(testHash(912), "Torrent", env.root, 0, file)), nil)
+	if err := env.svc.WaitForScan("manual"); err != nil {
+		t.Fatal(err)
+	}
+	id := fileIDByPath(t, env.db, "Torrent/ignored.mkv.part")
+	_, err := env.svc.PreviewTrash(ctx, id)
+	expectDownloadedError(t, err, "DOWNLOADED_FILE_IN_USE", 409)
+	env.source.set(healthySnapshot(), nil)
+	if err := os.Remove(other); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.svc.WaitForScan("manual"); err != nil {
+		t.Fatal(err)
+	}
+	state, err := env.svc.State(ctx)
+	if err != nil || state.Total != 1 || len(state.Files) != 1 || state.Files[0].ID != id || state.Files[0].Usage != "free" || state.Files[0].Completeness != "known_partial" {
+		t.Fatalf("released state: %+v %v", state, err)
+	}
+	preview, err := env.svc.PreviewTrash(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = env.svc.TrashFile(ctx, id, confirmationFor(preview)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = os.Stat(part); !os.IsNotExist(err) {
+		t.Fatalf("part remains: %v", err)
+	}
+	preview, err = env.svc.PreviewDelete(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = env.svc.Delete(ctx, id, confirmationFor(preview)); err != nil {
+		t.Fatal(err)
+	}
+}

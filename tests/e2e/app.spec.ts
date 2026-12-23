@@ -89,6 +89,13 @@ test('library fits desktop and mobile screens', async ({ page }) => {
       exact: true,
     }),
   ).toBeVisible();
+  const selectMovies = page.getByRole('button', { name: 'Выбрать фильмы' });
+  await expect(selectMovies).toHaveCSS('display', /^(inline-)?flex$/);
+  await expect(selectMovies).toHaveCSS('align-items', 'center');
+  const trashHeight = await page
+    .getByRole('button', { name: /Корзина/ })
+    .evaluate((button) => getComputedStyle(button).height);
+  await expect(selectMovies).toHaveCSS('height', trashHeight);
   await page.screenshot({
     path: 'test-results/library-desktop.png',
     fullPage: true,
@@ -1738,6 +1745,20 @@ test('manual file import requires completeness confirmation and follows recovery
   ).toBeVisible({
     timeout: 8000,
   });
+  const importCard = page
+    .getByRole('article')
+    .filter({ hasText: 'Требуется восстановление' });
+  await expect(importCard.getByRole('progressbar')).toHaveAttribute(
+    'value',
+    '99',
+  );
+  await expect(importCard.getByText('Диск временно недоступен')).toBeVisible();
+  await page.screenshot({ path: 'test-results/import-card-desktop.png' });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(
+    importCard.getByRole('button', { name: 'Подробнее об импорте 81' }),
+  ).toBeVisible();
+  await page.screenshot({ path: 'test-results/import-card-mobile.png' });
   await page
     .getByRole('link', {
       name: 'История',
@@ -1766,11 +1787,14 @@ test('manual file import requires completeness confirmation and follows recovery
       name: 'Закрыть',
     })
     .click();
-  await expect(
-    page.getByText(job.targetPath, {
-      exact: true,
-    }),
-  ).toHaveCount(1);
+  const completedCard = page
+    .getByRole('article')
+    .filter({ hasText: 'Завершён' });
+  await expect(completedCard.getByTitle(job.targetPath)).toBeVisible();
+  await expect(completedCard.getByText('100%', { exact: true })).toBeVisible();
+  await expect(completedCard.getByRole('progressbar')).toHaveCount(0);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.screenshot({ path: 'test-results/import-card-completed.png' });
 });
 
 test('TMDB and existing movie selection invalidate old import previews on mobile', async ({ page }) => {

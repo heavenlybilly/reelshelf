@@ -149,7 +149,7 @@ func (s *usageSnapshot) collectRPCSafetyUsage(targetPath string, targetInfo os.F
 			}
 		}
 	}
-	hasPartSuffix := strings.HasSuffix(targetPath, ".part")
+	hasPartSuffix := strings.HasSuffix(strings.ToLower(targetPath), ".part")
 	insideIncomplete := rpc.incompleteDir != "" &&
 		pathInsideResolvedValues(rpc.incompleteResolved, targetResolved)
 	for torrentIndex, torrent := range rpc.torrents {

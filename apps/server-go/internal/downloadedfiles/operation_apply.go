@@ -201,6 +201,12 @@ func (s *Service) cleanupAfterOperation(operationID int64, opCtx downloadsOperat
 	}
 }
 
+// CleanupImportedParents is called after the import journal and indexes are committed.
+// The caller holds the shared operation gate; cleanup is optional and never recursive.
+func (s *Service) CleanupImportedParents(source ImportSource, historyID int64) error {
+	return s.cleanupDownloadParents(source.RootPath, source.RelativePath, "", historyID, source.RootIdentity)
+}
+
 /*
  * cleanupDownloadParents удаляет только пустые каталоги от родителя файла
  * вверх до заданной границы. Пустой boundary означает корень загрузок,

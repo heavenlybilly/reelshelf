@@ -31,6 +31,7 @@ func (e *Error) Error() string                        { return e.Message }
 func apiError(code, message string, status int) error { return &Error{code, message, status} }
 
 type Source interface {
+	CleanupImportedParents(downloadedfiles.ImportSource, int64) error
 	InspectImportSourceForOperation(context.Context, int64, int64, int64) (downloadedfiles.ImportSource, error)
 }
 type Service struct {

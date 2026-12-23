@@ -132,7 +132,7 @@ type indexQueryer interface {
 }
 
 func loadFileRowsPage(ctx context.Context, db indexQueryer, limit, offset int, options ListOptions) ([]fileRow, int, error) {
-	where := " FROM downloaded_files WHERE trashed_at IS NULL"
+	where := " FROM downloaded_files WHERE trashed_at IS NULL AND availability_state != 'missing'"
 	args := []any{}
 	if options.FileType != "" {
 		where += " AND file_type=?"

@@ -104,8 +104,8 @@ func TestStage8CRealTransmission(t *testing.T) {
 	app.cookie, app.csrf = setup.Result().Cookies()[0], auth.CSRF
 	app.putPath(true, mediaRoot, http.StatusOK)
 	app.putPath(false, downloadsRoot, http.StatusOK)
-	// A multifile torrent with piece boundaries aligned to the selected film.
-	manualContent := bytes.Repeat([]byte("manual-film-8c!x"), 4096)
+	// The last selected piece overlaps the unselected file.
+	manualContent := append(bytes.Repeat([]byte("manual-film-8c!x"), 4096), 42)
 	otherContent := bytes.Repeat([]byte("ignored-file-8c!"), 4096)
 	manual := stage8CMakeTorrent(t, "manual-release", [][]byte{manualContent, otherContent}, []string{"film.mkv", "ignored.mkv"})
 	stage8CSeed(t, ctx, seed, seedRoot, manual)
@@ -128,10 +128,35 @@ func TestStage8CRealTransmission(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := stage8CFileID(t, app, source)
+	part := filepath.Join(task.Directory, manual.name, "ignored.mkv.part")
+	if _, err = os.Stat(part); err != nil {
+		t.Fatalf("expected boundary piece .part file: %v", err)
+	}
+	partID := stage8CFileID(t, app, part)
+	app.downloadedRequest(t, http.MethodPost, fmt.Sprintf("/api/downloaded-files/%d/trash-preview", partID), "", true, true, http.StatusConflict)
 	choice := `{"mode":"manual","originalTitle":"Manual Film","releaseYear":2016}`
 	previewImport(t, app, id, choice, http.StatusConflict)
 	stage8CRemove(t, app, task.ID, "keep_files")
 	stage8CEqualFile(t, source, manualContent)
+	// Transmission may retain the boundary file or remove it when releasing the task.
+	if _, err = os.Stat(part); err == nil {
+		stage8CConfirmOperation(t, app, partID, "trash", stage8COperationPreview(t, app, partID, "trash"))
+		stage8CConfirmOperation(t, app, partID, "delete", stage8COperationPreview(t, app, partID, "delete"))
+	} else if !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if err = app.app.downloaded.WaitForScan("manual"); err != nil {
+		t.Fatal(err)
+	}
+	state, err := app.app.downloaded.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range state.Files {
+		if file.ID == partID {
+			t.Fatalf("removed part still listed: %+v", file)
+		}
+	}
 	id = stage8CFileID(t, app, source)
 	// The file cannot be acted on if the live daemon cannot be queried.
 	offline.Store(true)
@@ -167,6 +192,10 @@ func TestStage8CRealTransmission(t *testing.T) {
 	if _, err = os.Stat(source); !os.IsNotExist(err) {
 		t.Fatalf("source still present: %v", err)
 	}
+	stage8CWait(t, "empty released task directory cleanup", 5*time.Second, func() bool {
+		_, err := os.Stat(task.Directory)
+		return os.IsNotExist(err)
+	})
 	t.Log("restart, asynchronous import and source/target integrity verified")
 
 	autoContent := bytes.Repeat([]byte("automatic-film!x"), 4096)

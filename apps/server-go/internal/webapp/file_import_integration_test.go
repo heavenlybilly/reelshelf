@@ -126,6 +126,9 @@ func TestStage6DImportReleasedTorrent(t *testing.T) {
 	if _, err = os.Stat(source); !os.IsNotExist(err) {
 		t.Fatalf("source remains: %v", err)
 	}
+	if _, err = os.Stat(task.Directory); !os.IsNotExist(err) {
+		t.Fatalf("empty task directory remains: %v", err)
+	}
 	if content, err := os.ReadFile(filepath.Join(mediaRoot, job.TargetPath)); err != nil || string(content) != "film" {
 		t.Fatalf("target %q %v", content, err)
 	}

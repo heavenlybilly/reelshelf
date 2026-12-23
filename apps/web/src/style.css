@@ -989,7 +989,8 @@ h1 {
   padding: 3px;
 }
 
-.trash-open-button {
+.trash-open-button,
+.library-select-button {
   align-items: center;
   background: transparent;
   border: 1px solid #37343e;
@@ -999,12 +1000,16 @@ h1 {
   font: inherit;
   font-size: 11px;
   gap: 7px;
-  margin-left: auto;
   min-height: 38px;
   padding: 0 10px;
 }
 
-.trash-open-button:hover {
+.trash-open-button {
+  margin-left: auto;
+}
+
+.trash-open-button:hover,
+.library-select-button:hover {
   background: #1d1b22;
   color: #d0ccd5;
 }

@@ -213,8 +213,7 @@ func TestReplacementIncrementsVersionResetsConfirmationAndMissingPreservesID(t *
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(state.Files) != 1 || state.Files[0].Availability != "missing" ||
-		state.Files[0].OperationsAvailable || !containsReason(state.Files[0].BlockingReasons, "file_missing") {
+	if len(state.Files) != 0 || state.Total != 0 {
 		t.Fatalf("missing API view: %+v", state.Files)
 	}
 

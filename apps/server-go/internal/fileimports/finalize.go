@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -105,7 +106,17 @@ func (s *Service) finishPublished(ctx context.Context, i intent, roots fileguard
 	}
 	// Reconcile both indexes and the journal in one transaction. If a scan ran
 	// after publication, reuse its verified target and existing canonical card.
-	return s.applyPublished(ctx, i, targetInfo)
+	if err = s.applyPublished(ctx, i, targetInfo); err != nil {
+		return err
+	}
+	// Cleanup is best-effort after commit: failure cannot invalidate the import.
+	if s.Source != nil {
+		p.Source.RootPath = roots.Downloads
+		if err = s.Source.CleanupImportedParents(p.Source, i.HistoryID); err != nil {
+			log.Printf("import %d empty parent cleanup: %v", i.ID, err)
+		}
+	}
+	return nil
 }
 
 func (s *Service) applyPublished(ctx context.Context, i intent, info os.FileInfo) error {

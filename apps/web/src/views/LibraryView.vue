@@ -213,7 +213,8 @@ onMounted(() => {
         <span>{{ trash.files.length }}</span>
       </button>
       <button
-        class="secondary-button library-select-button"
+        class="library-select-button"
+        :aria-pressed="librarySelectionMode"
         type="button"
         @click="
           librarySelectionMode
