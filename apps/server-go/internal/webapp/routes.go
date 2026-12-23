@@ -148,36 +148,8 @@ func (s *Server) registerDownloads() {
 			return object{"accepted": true}, s.transmission.Control(ctx, action, hash)
 		})
 	}
-	s.route("GET /api/downloads/tmdb/search", 200, func(_ http.ResponseWriter, r *http.Request) (any, error) {
-		query := r.URL.Query().Get("query")
-		var year int
-		if q := r.URL.Query().Get("year"); q != "" {
-			n, err := strconv.Atoi(q)
-			if err != nil || n < 1888 || n > 3000 {
-				return nil, invalidRequest()
-			}
-			year = n
-		}
-		if query == "" || len(utf16.Encode([]rune(query))) > 200 {
-			return nil, invalidRequest()
-		}
-		if s.tmdb == nil {
-			return nil, tmdbNotConfigured()
-		}
-		candidates, err := s.tmdb.candidates(r.Context(), query, year)
-		return object{"candidates": candidates}, err
-	})
-	s.route("GET /api/downloads/tmdb/{id}", 200, func(_ http.ResponseWriter, r *http.Request) (any, error) {
-		id, err := positiveID(r.PathValue("id"))
-		if err != nil {
-			return nil, err
-		}
-		if s.tmdb == nil {
-			return nil, tmdbNotConfigured()
-		}
-		movie, err := s.tmdb.details(r.Context(), id)
-		return object{"candidate": movie.candidate()}, err
-	})
+	s.route("GET /api/downloads/tmdb/search", 200, s.searchTMDB)
+	s.route("GET /api/downloads/tmdb/{id}", 200, s.detailTMDB)
 }
 
 func (s *Server) lockDownload(hash string) bool {

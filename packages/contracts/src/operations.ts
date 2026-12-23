@@ -18,6 +18,7 @@ export const OperationHistoryItemSchema = Type.Object({
     Type.Literal('scan'),
     Type.Literal('download_scan'),
     Type.Literal('import'),
+    Type.Literal('downloaded_import'),
     Type.Literal('rename'),
     Type.Literal('trash'),
     Type.Literal('restore'),

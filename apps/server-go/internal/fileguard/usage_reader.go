@@ -25,9 +25,10 @@ type UsageReader struct {
 	source TorrentSource
 	roots  Roots
 
-	pendingOnce sync.Once
-	pending     []PendingOperation
-	pendingErr  error
+	ownImportID, ownImportHistoryID int64
+	pendingOnce                     sync.Once
+	pending                         []PendingOperation
+	pendingErr                      error
 
 	snapshotOnce sync.Once
 	snapshot     *usageSnapshot
@@ -36,6 +37,12 @@ type UsageReader struct {
 
 func NewUsageReader(ctx context.Context, db *sql.DB, source TorrentSource, roots Roots) *UsageReader {
 	return &UsageReader{ctx: ctx, db: db, source: source, roots: roots}
+}
+
+// ExcludeImportIntent excludes only the two records belonging to the current import.
+func (r *UsageReader) ExcludeImportIntent(id, historyID int64) {
+	r.ownImportID = id
+	r.ownImportHistoryID = historyID
 }
 
 func (r *UsageReader) pendingOperations() ([]PendingOperation, error) {
@@ -117,7 +124,9 @@ func (r *UsageReader) inspect(target Target, allowMissing bool, ownOperationID i
 	pendingReasons := []string{}
 	recoveryRequired := false
 	for _, operation := range operations {
-		if ownOperationID > 0 && operation.Source == "operation_history" && operation.ID == ownOperationID {
+		if (ownOperationID > 0 && operation.Source == "operation_history" && operation.ID == ownOperationID) ||
+			(r.ownImportID > 0 && operation.Source == "file_imports" && operation.ID == r.ownImportID) ||
+			(r.ownImportHistoryID > 0 && operation.Source == "operation_history" && operation.ID == r.ownImportHistoryID && operation.Type == "downloaded_import") {
 			continue
 		}
 		if !operationMatchesTarget(operation, target, relative, absolutePath, identity, downloadedFileID) {

@@ -14,6 +14,7 @@ import (
 	"unicode"
 
 	"golang.org/x/text/unicode/norm"
+	"reelshelf/server/internal/fileimports"
 )
 
 type metadata struct {
@@ -124,14 +125,30 @@ func (m *metadata) details(ctx context.Context, id int64) (tmdbMovie, error) {
 	if err := m.get(ctx, "movie/"+strconv.FormatInt(id, 10), make(url.Values), &movie); err != nil {
 		return movie, err
 	}
-	if !movie.valid() {
+	if !movie.valid() || movie.ID != id {
 		return movie, &HTTPError{"TMDB_RESPONSE_INVALID", "TMDB вернул неполные сведения о фильме.", 502}
 	}
-	movie.ID = id
 	if movie.Overview != nil && strings.TrimSpace(*movie.Overview) == "" {
 		movie.Overview = nil
 	}
 	return movie, nil
+}
+
+// importMovie fetches verified metadata without creating or changing a card.
+func (m *metadata) importMovie(ctx context.Context, id int64) (fileimports.Movie, error) {
+	details, err := m.details(ctx, id)
+	if err != nil {
+		return fileimports.Movie{}, err
+	}
+	if details.IMDB != nil && strings.TrimSpace(*details.IMDB) == "" {
+		details.IMDB = nil
+	}
+	candidate := details.candidate()
+	year := 0
+	if candidate.Year != nil {
+		year = *candidate.Year
+	}
+	return fileimports.Movie{OriginalTitle: candidate.Original, ReleaseYear: year, TMDBID: &details.ID, IMDbID: details.IMDB, LocalizedTitle: details.Title, OriginalLanguage: details.Language, Overview: details.Overview, PosterPath: details.Poster, BackdropPath: details.Backdrop, RuntimeMinutes: details.Runtime, VoteAverage: details.Vote}, nil
 }
 
 type metadataRecord struct {

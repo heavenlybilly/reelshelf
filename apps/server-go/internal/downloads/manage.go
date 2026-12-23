@@ -62,6 +62,9 @@ func (s *Service) Add(ctx context.Context, input AddDownload) (_ Object, err err
 	if !localFileName(name) {
 		return nil, &Error{"DOWNLOAD_DIRECTORY_UNSAFE", "Каталог загрузки не прошёл проверку безопасности.", 409}
 	}
+	if err := s.ensureImportDirectoryAvailable(ctx, name); err != nil {
+		return nil, err
+	}
 	if err := s.checkDownloadsStorage(paths.downloads); err != nil {
 		return nil, err
 	}
@@ -179,6 +182,9 @@ func (s *Service) resumeAddLocked(ctx context.Context, hash string, torrent []by
 	name := fmt.Sprintf("%s (%d)", job.title, job.year)
 	if !localFileName(name) {
 		return nil, &Error{"DOWNLOAD_DIRECTORY_UNSAFE", "Каталог загрузки не прошёл проверку безопасности.", 409}
+	}
+	if err := s.ensureImportDirectoryAvailable(ctx, name); err != nil {
+		return nil, err
 	}
 	if err := s.checkDownloadsStorage(paths.downloads); err != nil {
 		return nil, err

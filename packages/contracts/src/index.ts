@@ -7,3 +7,4 @@ export * from './operations.js';
 export * from './library/index.js';
 export * from './settings.js';
 export * from './torrents.js';
+export * from './file-imports.js';

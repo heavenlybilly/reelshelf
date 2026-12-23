@@ -157,7 +157,7 @@ func operationHistoryRoots(kind string) (RootKind, RootKind) {
 		return RootDownloads, RootDownloads
 	case "rename", "trash", "restore", "delete":
 		return RootMedia, RootMedia
-	case "import":
+	case "import", "downloaded_import":
 		return RootDownloads, RootMedia
 	default:
 		return "", ""

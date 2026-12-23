@@ -13,6 +13,7 @@ import (
 	"unicode"
 
 	"reelshelf/server/internal/mediafiles"
+	"reelshelf/server/internal/oplock"
 )
 
 type APIError = apiError
@@ -40,7 +41,7 @@ type MovieInput struct {
 	IMDbID *string `json:"imdbId"`
 }
 
-func (in *MovieInput) normalize() error {
+func (in *MovieInput) Normalize() error {
 	in.Title = strings.TrimFunc(in.Title, func(r rune) bool {
 		return r != '\u0085' && (unicode.IsSpace(r) || r == '\uFEFF')
 	})
@@ -58,7 +59,7 @@ func (in *MovieInput) normalize() error {
 }
 
 func (s *service) saveMovie(id int64, input MovieInput) (any, error) {
-	if err := input.normalize(); err != nil {
+	if err := input.Normalize(); err != nil {
 		return nil, err
 	}
 	release, err := s.acquireGuardedOperation()
@@ -66,6 +67,16 @@ func (s *service) saveMovie(id int64, input MovieInput) (any, error) {
 		return nil, err
 	}
 	defer release()
+	var path string
+	var selectedMovie sql.NullInt64
+	if err = s.db.QueryRow(`SELECT relative_path,movie_id FROM media_files WHERE id=?`, id).Scan(&path, &selectedMovie); errors.Is(err, sql.ErrNoRows) {
+		return nil, fileNotFound()
+	} else if err != nil {
+		return nil, err
+	}
+	if err = s.ensureImportAvailable(path, selectedMovie.Int64); err != nil {
+		return nil, err
+	}
 	err = s.transaction(func(tx *sql.Tx) error {
 		var movie sql.NullInt64
 		err := tx.QueryRow("SELECT movie_id FROM media_files WHERE id = ?", id).Scan(&movie)
@@ -117,6 +128,17 @@ func (s *service) saveMovie(id int64, input MovieInput) (any, error) {
 		return nil, &apiError{"MOVIE_CONFLICT", "Фильм с такими названием, годом или внешним идентификатором уже существует.", 409}
 	}
 	return s.readFile(id)
+}
+
+func (s *service) ensureImportAvailable(path string, movieID int64) error {
+	reserved, err := oplock.ImportReserved(s.ctx, s.db, oplock.ImportReservation{MediaPath: path, MovieID: movieID})
+	if err != nil {
+		return err
+	}
+	if reserved {
+		return &apiError{"MEDIA_IMPORT_INCOMPLETE", "Файл или карточка зарезервированы незавершённым импортом.", 409}
+	}
+	return nil
 }
 
 func (s *service) transaction(run func(*sql.Tx) error) error {
@@ -260,7 +282,7 @@ func preview(root string, file operationFile, input MovieInput) (renamePreview, 
 }
 
 func (s *service) rename(id int64, input MovieInput, previewOnly bool, operation int64) (any, error) {
-	if err := input.normalize(); err != nil {
+	if err := input.Normalize(); err != nil {
 		return nil, err
 	}
 	file, err := s.operationFile(id, false)
@@ -275,8 +297,27 @@ func (s *service) rename(id int64, input MovieInput, previewOnly bool, operation
 		return nil, err
 	}
 	p, err := preview(root, file, input)
-	if err != nil || previewOnly {
+	if err != nil {
 		return p, err
+	}
+	if err = s.ensureImportAvailable(p.Target, file.movieID.Int64); err != nil {
+		var linked *apiError
+		if previewOnly && errors.As(err, &linked) && linked.Code == "MEDIA_IMPORT_INCOMPLETE" {
+			p.Conflict = true
+			return p, nil
+		}
+		return nil, err
+	}
+	if err = s.ensureImportAvailable(file.path, 0); err != nil {
+		var linked *apiError
+		if previewOnly && errors.As(err, &linked) && linked.Code == "MEDIA_IMPORT_INCOMPLETE" {
+			p.Conflict = true
+			return p, nil
+		}
+		return nil, err
+	}
+	if previewOnly {
+		return p, nil
 	}
 	if p.Conflict {
 		return nil, &apiError{"MEDIA_FILE_CONFLICT", "Файл или каталог с итоговым именем уже существует.", 409}

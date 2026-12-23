@@ -60,22 +60,7 @@ func mapDownloadedFileError(err error) error {
  * при переименовании файлов внутри корня, в отличие от размера и mtime.
  */
 func (s *Service) rootIdentityFor(canonicalRoot string) (string, error) {
-	info, err := os.Stat(canonicalRoot)
-	if err != nil {
-		return "", err
-	}
-	raw, err := fileguard.FileIdentity(info)
-	if err != nil {
-		return "", err
-	}
-	object := devInoFromIdentity(raw)
-	if object == "" {
-		return "", fmt.Errorf("root identity unavailable")
-	}
-	if mount := fileguard.StorageIdentity(s.storage, fileguard.RootDownloads); mount != "" {
-		return mount + "|" + object, nil
-	}
-	return object, nil
+	return fileguard.RootIdentity(s.storage, fileguard.RootDownloads, canonicalRoot)
 }
 
 func (s *Service) operationContext(ctx context.Context) (downloadsOperationContext, error) {

@@ -44,6 +44,17 @@ func (s *Service) acquireGate(ctx context.Context) (func(), error) {
 	return release, nil
 }
 
+func (s *Service) ensureImportDirectoryAvailable(ctx context.Context, name string) error {
+	reserved, err := oplock.ImportReserved(ctx, s.DB, oplock.ImportReservation{MediaPath: name, DownloadsPath: name})
+	if err != nil {
+		return err
+	}
+	if reserved {
+		return &Error{"DOWNLOAD_IMPORT_RESERVED", "Каталог зарезервирован независимым импортом скачанного файла.", 409}
+	}
+	return nil
+}
+
 func (s *Service) scanUnderGate() error {
 	if s.ScanLocked != nil {
 		return s.ScanLocked()
@@ -180,6 +191,9 @@ func (s *Service) Import(ctx context.Context, hash string, seed bool) (err error
 		return notReady()
 	}
 	if err != nil {
+		return err
+	}
+	if err = s.ensureImportDirectoryAvailable(ctx, fmt.Sprintf("%s (%d)", job.title, job.year)); err != nil {
 		return err
 	}
 	paths, err := s.paths()

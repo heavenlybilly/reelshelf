@@ -23,6 +23,7 @@ import (
 	"reelshelf/server/internal/downloadedfiles"
 	"reelshelf/server/internal/downloads"
 	"reelshelf/server/internal/fileguard"
+	"reelshelf/server/internal/fileimports"
 	"reelshelf/server/internal/library"
 	"reelshelf/server/internal/storage"
 	"reelshelf/server/internal/torrents"
@@ -42,6 +43,7 @@ type Server struct {
 	db              *sql.DB
 	library         *library.Service
 	downloaded      *downloadedfiles.Service
+	imports         *fileimports.Service
 	torrents        *torrents.Service
 	transmission    *downloads.Service
 	storage         *storage.Guard
@@ -180,6 +182,11 @@ func New(config Config, db *sql.DB) (*Server, error) {
 		s.background.Wait()
 		return nil, err
 	}
+	s.imports = &fileimports.Service{DB: db, Source: s.downloaded, RPC: torrentSource, Storage: guard, Gate: s.library.Gate()}
+	if s.tmdb != nil {
+		s.imports.TMDB = s.tmdb.importMovie
+	}
+	s.background.Go(func() { s.imports.Watch(ctx) })
 	if s.transmission != nil {
 		s.torrents = &torrents.Service{DB: db, RPC: s.transmission.Client, Storage: guard, Gate: s.library.Gate(), Scan: func() error { return s.downloaded.WaitForScan("manual") }}
 		s.background.Go(func() { s.torrents.Watch(ctx) })
@@ -310,6 +317,7 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 	var lib *library.APIError
 	var transfer *downloads.Error
 	var indexed *downloadedfiles.Error
+	var imported *fileimports.Error
 	switch {
 	case errors.As(err, &local):
 		public = *local
@@ -319,6 +327,8 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 		public = HTTPError{transfer.Code, transfer.Message, transfer.Status}
 	case errors.As(err, &indexed):
 		public = HTTPError{indexed.Code, indexed.Message, indexed.Status}
+	case errors.As(err, &imported):
+		public = HTTPError{imported.Code, imported.Message, imported.Status}
 	}
 	id, _ := r.Context().Value(requestIDKey).(string)
 	if public.Status >= 500 {
@@ -447,5 +457,6 @@ func (s *Server) registerRoutes() {
 	s.registerDownloads()
 	s.registerTorrents()
 	s.registerDownloadedFiles()
+	s.registerFileImports()
 	s.mux.HandleFunc("/", s.static)
 }

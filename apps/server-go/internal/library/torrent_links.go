@@ -80,6 +80,12 @@ func pathMatchesCanonical(path, canonical string) bool {
  * связанной раздачи. Автоматически удалять торрент или его данные нельзя.
  */
 func (s *service) ensureMediaFileNotLinked(root string, fileID int64, file operationFile, sourcePath string, info os.FileInfo) error {
+	for _, path := range operationPathCandidates(file) {
+		if err := s.ensureImportAvailable(path, 0); err != nil {
+			return err
+		}
+	}
+
 	rows, err := s.db.Query(`SELECT j.hash, j.original_title, j.release_year, j.status,
 		j.media_file_id, j.attempt_count,
 		coalesce((SELECT f.size_bytes FROM download_job_files f
