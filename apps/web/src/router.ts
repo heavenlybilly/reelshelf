@@ -29,6 +29,14 @@ export const router = createRouter({
       component: () => import('./views/DownloadsView.vue'),
     },
     {
+      path: '/downloads/legacy',
+      component: () => import('./views/LegacyDownloadsView.vue'),
+    },
+    {
+      path: '/downloaded-files',
+      component: () => import('./views/DownloadedFilesView.vue'),
+    },
+    {
       path: '/settings',
       component: () => import('./views/SettingsView.vue'),
     },

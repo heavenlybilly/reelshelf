@@ -35,7 +35,8 @@ func (s *Server) registerDownloadedFiles() {
 		if err != nil {
 			return nil, err
 		}
-		return s.downloaded.StatePage(r.Context(), limit, offset)
+		query := r.URL.Query()
+		return s.downloaded.StatePageWithOptions(r.Context(), limit, offset, downloadedfiles.ListOptions{Query: query.Get("query"), FileType: query.Get("fileType"), Completeness: query.Get("completeness"), Sort: query.Get("sort")})
 	})
 	s.route("GET /api/downloaded-files/trash", 200, func(_ http.ResponseWriter, r *http.Request) (any, error) {
 		return s.downloaded.Trash(r.Context())

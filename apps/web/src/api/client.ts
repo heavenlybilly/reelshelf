@@ -94,3 +94,36 @@ export async function apiFetch(
 
   return response;
 }
+
+export function csrfHeaders(): Record<string, string> {
+  const token = useAuthState().csrfToken;
+
+  if (!token) {
+    throw new Error('Отсутствует защитный токен сессии.');
+  }
+
+  return {
+    'x-csrf-token': token,
+  };
+}
+
+export async function requestJson<T>(
+  path: string,
+  validate: (value: unknown) => value is T,
+  init?: RequestInit,
+): Promise<T> {
+  const response = await apiFetch(path, init);
+  const payload: unknown = await response.json().catch(() => undefined);
+
+  if (!response.ok) {
+    throw new Error(
+      readPayloadError(payload).message || 'Не удалось выполнить запрос.',
+    );
+  }
+
+  if (!validate(payload)) {
+    throw new Error('Сервер вернул неизвестный формат ответа.');
+  }
+
+  return payload;
+}

@@ -15,15 +15,18 @@ type ImportRequest struct {
 }
 
 type Job struct {
-	ID         int64   `json:"id"`
-	SourceID   *int64  `json:"sourceId"`
-	TargetPath string  `json:"targetPath"`
-	State      string  `json:"state"`
-	Phase      string  `json:"phase"`
-	Progress   int     `json:"progressPercent"`
-	Attempts   int     `json:"attemptCount"`
-	Error      *string `json:"errorMessage"`
-	HistoryID  int64   `json:"operationHistoryId"`
+	ID          int64   `json:"id"`
+	SourceID    *int64  `json:"sourceId"`
+	TargetPath  string  `json:"targetPath"`
+	State       string  `json:"state"`
+	Phase       string  `json:"phase"`
+	Progress    int     `json:"progressPercent"`
+	Attempts    int     `json:"attemptCount"`
+	Error       *string `json:"errorMessage"`
+	HistoryID   int64   `json:"operationHistoryId"`
+	CreatedAt   int64   `json:"createdAt"`
+	UpdatedAt   int64   `json:"updatedAt"`
+	CompletedAt *int64  `json:"completedAt"`
 }
 
 type intent struct {
@@ -33,11 +36,11 @@ type intent struct {
 	TargetIdentity, TemporaryPath, TemporaryIdentity string
 }
 
-const jobColumns = `id,coalesce(source_file_id,json_extract(preview_json,'$.preview.source.id')),target_relative_path,state,coalesce(phase,''),progress_percent,attempt_count,error_message,coalesce(operation_history_id,0)`
+const jobColumns = `id,coalesce(source_file_id,json_extract(preview_json,'$.preview.source.id')),target_relative_path,state,coalesce(phase,''),progress_percent,attempt_count,error_message,coalesce(operation_history_id,0),created_at,updated_at,completed_at`
 
 func scanJob(row interface{ Scan(...any) error }) (Job, error) {
 	var j Job
-	err := row.Scan(&j.ID, &j.SourceID, &j.TargetPath, &j.State, &j.Phase, &j.Progress, &j.Attempts, &j.Error, &j.HistoryID)
+	err := row.Scan(&j.ID, &j.SourceID, &j.TargetPath, &j.State, &j.Phase, &j.Progress, &j.Attempts, &j.Error, &j.HistoryID, &j.CreatedAt, &j.UpdatedAt, &j.CompletedAt)
 	return j, err
 }
 func (s *Service) GetJob(ctx context.Context, id int64) (Job, error) {
@@ -48,7 +51,7 @@ func (s *Service) GetJob(ctx context.Context, id int64) (Job, error) {
 	return j, err
 }
 func (s *Service) ListJobs(ctx context.Context) ([]Job, error) {
-	rows, err := s.DB.QueryContext(ctx, "SELECT "+jobColumns+" FROM file_imports ORDER BY id DESC LIMIT 100")
+	rows, err := s.DB.QueryContext(ctx, "SELECT "+jobColumns+" FROM file_imports WHERE state IN ('queued','running','partial','recovery_required') OR id IN (SELECT id FROM file_imports ORDER BY id DESC LIMIT 100) ORDER BY id DESC")
 	if err != nil {
 		return nil, err
 	}
@@ -139,7 +142,7 @@ func (s *Service) findJob(ctx context.Context, id int64, token string) (Job, boo
 func (s *Service) loadIntent(ctx context.Context, id int64) (intent, error) {
 	var i intent
 	var raw string
-	err := s.DB.QueryRowContext(ctx, "SELECT "+jobColumns+`,coalesce(preview_json,''),coalesce(target_file_identity,''),coalesce(temporary_path,''),coalesce(temporary_identity,'') FROM file_imports WHERE id=?`, id).Scan(&i.ID, &i.SourceID, &i.TargetPath, &i.State, &i.Phase, &i.Progress, &i.Attempts, &i.Error, &i.HistoryID, &raw, &i.TargetIdentity, &i.TemporaryPath, &i.TemporaryIdentity)
+	err := s.DB.QueryRowContext(ctx, "SELECT "+jobColumns+`,coalesce(preview_json,''),coalesce(target_file_identity,''),coalesce(temporary_path,''),coalesce(temporary_identity,'') FROM file_imports WHERE id=?`, id).Scan(&i.ID, &i.SourceID, &i.TargetPath, &i.State, &i.Phase, &i.Progress, &i.Attempts, &i.Error, &i.HistoryID, &i.CreatedAt, &i.UpdatedAt, &i.CompletedAt, &raw, &i.TargetIdentity, &i.TemporaryPath, &i.TemporaryIdentity)
 	if err != nil {
 		return i, err
 	}

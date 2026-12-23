@@ -8,6 +8,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	"reelshelf/server/internal/fileguard"
 )
@@ -41,14 +42,17 @@ const fileRowColumns = `id, relative_path, file_type, size_bytes, modified_at,
 	completeness_state, movie_hint_title, movie_hint_year, movie_hint_tmdb_id,
 	download_comment, version, trashed_at IS NOT NULL`
 
+func scanFileRow(rows *sql.Rows) (fileRow, error) {
+	var row fileRow
+	err := rows.Scan(&row.id, &row.relativePath, &row.fileType, &row.sizeBytes, &row.modifiedAt, &row.fileIdentity, &row.firstSeenAt, &row.lastSeenAt, &row.availability, &row.completeness, &row.hintTitle, &row.hintYear, &row.hintTMDBID, &row.comment, &row.version, &row.trashed)
+	return row, err
+}
+
 func scanFileRows(rows *sql.Rows) ([]fileRow, error) {
 	result := []fileRow{}
 	for rows.Next() {
-		var row fileRow
-		if err := rows.Scan(&row.id, &row.relativePath, &row.fileType, &row.sizeBytes,
-			&row.modifiedAt, &row.fileIdentity, &row.firstSeenAt, &row.lastSeenAt,
-			&row.availability, &row.completeness, &row.hintTitle, &row.hintYear,
-			&row.hintTMDBID, &row.comment, &row.version, &row.trashed); err != nil {
+		row, err := scanFileRow(rows)
+		if err != nil {
 			return nil, err
 		}
 		result = append(result, row)
@@ -72,15 +76,97 @@ func loadFileRows(ctx context.Context, db *sql.DB, id int64) ([]fileRow, error) 
 	return scanFileRows(rows)
 }
 
-func loadFileRowsPage(ctx context.Context, db *sql.DB, limit, offset int) ([]fileRow, int, error) {
+// ListOptions filters indexed metadata before pagination. Usage checks still
+// run only for the selected page, using the existing shared RPC snapshot.
+type ListOptions struct {
+	Query        string
+	FileType     string
+	Completeness string
+	Sort         string
+}
+
+func (o ListOptions) validate() error {
+	if !utf8.ValidString(o.Query) || utf8.RuneCountInString(o.Query) > 200 {
+		return apiError("VALIDATION_ERROR", "Некорректный поисковый запрос.", 400)
+	}
+	switch o.FileType {
+	case "", "video", "other", "directory":
+	default:
+		return apiError("VALIDATION_ERROR", "Некорректный тип файла.", 400)
+	}
+	switch o.Completeness {
+	case "", "confirmed_complete", "known_partial", "unverified":
+	default:
+		return apiError("VALIDATION_ERROR", "Некорректное состояние полноты.", 400)
+	}
+	switch o.Sort {
+	case "", "name", "name_desc", "size_asc", "size_desc", "modified_asc", "modified_desc":
+	default:
+		return apiError("VALIDATION_ERROR", "Некорректная сортировка файлов.", 400)
+	}
+	return nil
+}
+
+func (o ListOptions) orderBy() string {
+	switch o.Sort {
+	case "name_desc":
+		return "relative_path COLLATE NOCASE DESC, id DESC"
+	case "size_asc":
+		return "size_bytes ASC, relative_path COLLATE NOCASE, id"
+	case "size_desc":
+		return "size_bytes DESC, relative_path COLLATE NOCASE, id"
+	case "modified_asc":
+		return "modified_at ASC, relative_path COLLATE NOCASE, id"
+	case "modified_desc":
+		return "modified_at DESC, relative_path COLLATE NOCASE, id"
+	default:
+		return "relative_path COLLATE NOCASE, id"
+	}
+}
+
+func loadFileRowsPage(ctx context.Context, db *sql.DB, limit, offset int, options ListOptions) ([]fileRow, int, error) {
+	where := " FROM downloaded_files WHERE trashed_at IS NULL"
+	args := []any{}
+	if options.FileType != "" {
+		where += " AND file_type=?"
+		args = append(args, options.FileType)
+	}
+	if options.Completeness != "" {
+		where += " AND completeness_state=?"
+		args = append(args, options.Completeness)
+	}
+	query := "SELECT " + fileRowColumns + where + " ORDER BY " + options.orderBy()
+	search := strings.ToLower(strings.TrimSpace(options.Query))
+	if search != "" {
+		// SQLite's built-in NOCASE only folds ASCII. Stream metadata through Go
+		// for Unicode filenames/comments, retaining at most one page in memory.
+		rows, err := db.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, 0, err
+		}
+		defer rows.Close()
+		result := []fileRow{}
+		total := 0
+		for rows.Next() {
+			row, err := scanFileRow(rows)
+			if err != nil {
+				return nil, 0, err
+			}
+			if !strings.Contains(strings.ToLower(row.relativePath), search) && !strings.Contains(strings.ToLower(row.comment.String), search) && !strings.Contains(strings.ToLower(row.hintTitle.String), search) {
+				continue
+			}
+			if total >= offset && len(result) < limit {
+				result = append(result, row)
+			}
+			total++
+		}
+		return result, total, rows.Err()
+	}
 	var total int
-	if err := db.QueryRowContext(ctx,
-		`SELECT count(*) FROM downloaded_files WHERE trashed_at IS NULL`).Scan(&total); err != nil {
+	if err := db.QueryRowContext(ctx, "SELECT count(*)"+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
-	rows, err := db.QueryContext(ctx, `SELECT `+fileRowColumns+` FROM downloaded_files
-		WHERE trashed_at IS NULL
-		ORDER BY relative_path COLLATE NOCASE, id LIMIT ? OFFSET ?`, limit, offset)
+	rows, err := db.QueryContext(ctx, query+" LIMIT ? OFFSET ?", append(args, limit, offset)...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -375,6 +461,13 @@ func (s *Service) State(ctx context.Context) (State, error) {
 // StatePage возвращает ограниченную страницу индекса. Проверка использования
 // выполняется только для файлов страницы, а не для всего индекса.
 func (s *Service) StatePage(ctx context.Context, limit, offset int) (State, error) {
+	return s.StatePageWithOptions(ctx, limit, offset, ListOptions{})
+}
+
+func (s *Service) StatePageWithOptions(ctx context.Context, limit, offset int, options ListOptions) (State, error) {
+	if err := options.validate(); err != nil {
+		return State{}, err
+	}
 	if limit <= 0 {
 		limit = DefaultListLimit
 	}
@@ -388,7 +481,7 @@ func (s *Service) StatePage(ctx context.Context, limit, offset int) (State, erro
 	if err != nil {
 		return State{}, err
 	}
-	rows, total, err := loadFileRowsPage(ctx, s.DB, limit, offset)
+	rows, total, err := loadFileRowsPage(ctx, s.DB, limit, offset, options)
 	if err != nil {
 		return State{}, err
 	}

@@ -7,13 +7,37 @@ import {
   LoaderCircle,
   RefreshCw,
 } from 'lucide-vue-next';
-import { onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { loadOperations } from '../api/operations';
+import { usePolling } from '@/composables/usePolling';
+import { useImportJobs } from '@/composables/useImportJobs';
+import ImportJobList from '@/components/fileImports/ImportJobList.vue';
+import ImportJobDrawer from '@/components/fileImports/ImportJobDrawer.vue';
+import type { FileImportJob } from '@reelshelf/contracts';
 
 const operations = ref<OperationHistoryItem[]>([]);
 const loading = ref(true);
 const error = ref('');
-let timer: ReturnType<typeof setInterval> | undefined;
+let request: AbortController | null = null;
+let disposed = false;
+const imports = useImportJobs();
+const selectedImport = ref<number | null>(null);
+const generalOperations = computed(() => {
+  const ids = new Set(imports.jobs.value.map((job) => job.operationHistoryId));
+
+  return operations.value.filter(
+    (operation) =>
+      operation.type !== 'downloaded_import' || !ids.has(operation.id),
+  );
+});
+function importChanged(job: FileImportJob): void {
+  imports.update(job);
+  void refresh(true);
+}
+function refreshAll(): void {
+  void imports.refresh(true);
+  void refresh(true);
+}
 
 const typeLabels: Record<OperationHistoryItem['type'], string> = {
   delete: 'Удаление',
@@ -45,31 +69,43 @@ function formatDate(value: string): string {
   }).format(new Date(value));
 }
 
-async function refresh(silent = false): Promise<void> {
-  if (!silent) {
-    loading.value = true;
+async function refresh(replace = false): Promise<void> {
+  if (disposed || (request && !replace)) {
+    return;
   }
+  request?.abort();
+  const current = new AbortController();
+  request = current;
 
   try {
-    operations.value = (await loadOperations()).operations;
-    error.value = '';
+    const response = await loadOperations(current.signal);
+
+    if (request === current && !disposed) {
+      operations.value = response.operations;
+      error.value = '';
+    }
   } catch (reason) {
-    error.value =
-      reason instanceof Error ? reason.message : 'Не удалось обновить историю.';
+    if (request === current && !disposed) {
+      error.value =
+        reason instanceof Error
+          ? reason.message
+          : 'Не удалось обновить историю.';
+    }
   } finally {
-    loading.value = false;
+    if (request === current && !disposed) {
+      request = null;
+      loading.value = false;
+    }
   }
 }
-
-onMounted(async () => {
-  await refresh();
-  timer = setInterval(() => void refresh(true), 5000);
+const polling = usePolling(refresh, 5000);
+onMounted(() => {
+  void refresh();
+  polling.start();
 });
-
 onBeforeUnmount(() => {
-  if (timer) {
-    clearInterval(timer);
-  }
+  disposed = true;
+  request?.abort();
 });
 </script>
 
@@ -83,13 +119,25 @@ onBeforeUnmount(() => {
       </div>
       <button
         type="button"
-        @click="refresh()"
+        @click="refreshAll"
       >
         <RefreshCw :size="17" />
         Обновить
       </button>
     </header>
 
+    <ImportJobList
+      :jobs="imports.jobs.value"
+      :error="imports.error.value"
+      @details="selectedImport = $event"
+    />
+    <ImportJobDrawer
+      v-if="selectedImport !== null"
+      :id="selectedImport"
+      :key="selectedImport"
+      @close="selectedImport = null"
+      @changed="importChanged"
+    />
     <p
       v-if="error"
       class="operations-error"
@@ -106,7 +154,9 @@ onBeforeUnmount(() => {
       />
     </div>
     <div
-      v-else-if="operations.length === 0"
+      v-else-if="
+        generalOperations.length === 0 && imports.jobs.value.length === 0
+      "
       class="operations-empty"
     >
       <Clock3 :size="26" />
@@ -114,11 +164,11 @@ onBeforeUnmount(() => {
       <p>Здесь появятся сканирования и операции с файлами.</p>
     </div>
     <div
-      v-else
+      v-else-if="generalOperations.length"
       class="operations-list"
     >
       <article
-        v-for="operation in operations"
+        v-for="operation in generalOperations"
         :key="operation.id"
         class="operation-row"
       >

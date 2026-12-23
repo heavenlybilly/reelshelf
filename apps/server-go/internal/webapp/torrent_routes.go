@@ -19,10 +19,10 @@ func (s *Server) registerTorrents() {
 	})
 	s.route("GET /api/torrents", 200, func(_ http.ResponseWriter, r *http.Request) (any, error) {
 		if s.torrents == nil {
-			return object{"tasks": []any{}}, nil
+			return object{"tasks": []any{}, "configured": false}, nil
 		}
 		tasks, err := s.torrents.List()
-		return object{"tasks": tasks}, err
+		return object{"tasks": tasks, "configured": true}, err
 	})
 	s.route("POST /api/torrents", 200, func(w http.ResponseWriter, r *http.Request) (any, error) {
 		if s.torrents == nil {

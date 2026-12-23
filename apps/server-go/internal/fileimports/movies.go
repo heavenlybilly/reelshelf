@@ -135,7 +135,7 @@ func (s *Service) resolveMovie(ctx context.Context, choice MovieSelection, propo
 		}
 		return movie, nil
 	}
-	rows, err := s.DB.QueryContext(ctx, "SELECT "+movieColumns+` FROM movies WHERE (original_title = ? COLLATE NOCASE AND release_year=?) OR tmdb_id=? OR imdb_id=? ORDER BY id`, proposed.OriginalTitle, proposed.ReleaseYear, proposed.TMDBID, proposed.IMDbID)
+	rows, err := s.DB.QueryContext(ctx, "SELECT "+movieColumns+` FROM movies WHERE release_year=? OR tmdb_id=? OR imdb_id=? ORDER BY id`, proposed.ReleaseYear, proposed.TMDBID, proposed.IMDbID)
 	if err != nil {
 		return Movie{}, err
 	}
@@ -146,7 +146,12 @@ func (s *Service) resolveMovie(ctx context.Context, choice MovieSelection, propo
 		if err != nil {
 			return Movie{}, err
 		}
-		matches = append(matches, movie)
+		titleMatches := movie.ReleaseYear == proposed.ReleaseYear && strings.EqualFold(movie.OriginalTitle, proposed.OriginalTitle)
+		tmdbMatches := movie.TMDBID != nil && proposed.TMDBID != nil && *movie.TMDBID == *proposed.TMDBID
+		imdbMatches := movie.IMDbID != nil && proposed.IMDbID != nil && *movie.IMDbID == *proposed.IMDbID
+		if titleMatches || tmdbMatches || imdbMatches {
+			matches = append(matches, movie)
+		}
 	}
 	if err = rows.Err(); err != nil {
 		return Movie{}, err
@@ -173,7 +178,12 @@ func (s *Service) SearchMovies(ctx context.Context, query string, year int) ([]M
 	if !utf8.ValidString(query) || utf8.RuneCountInString(query) > 200 || year != 0 && (year < 1888 || year > 3000) {
 		return nil, apiError("IMPORT_SELECTION_INVALID", "Некорректные параметры поиска фильма.", 400)
 	}
-	rows, err := s.DB.QueryContext(ctx, "SELECT "+movieColumns+` FROM movies WHERE (?='' OR instr(lower(original_title),lower(?))>0 OR instr(lower(coalesce(localized_title,'')),lower(?))>0) AND (?=0 OR release_year=?) ORDER BY original_title COLLATE NOCASE,release_year,id LIMIT 50`, query, query, query, year, year)
+	search := strings.ToLower(query)
+	sqlQuery := "SELECT " + movieColumns + ` FROM movies WHERE (?=0 OR release_year=?) ORDER BY original_title COLLATE NOCASE,release_year,id`
+	if search == "" {
+		sqlQuery += " LIMIT 50"
+	}
+	rows, err := s.DB.QueryContext(ctx, sqlQuery, year, year)
 	if err != nil {
 		return nil, err
 	}
@@ -184,7 +194,17 @@ func (s *Service) SearchMovies(ctx context.Context, query string, year int) ([]M
 		if err != nil {
 			return nil, err
 		}
+		localized := ""
+		if movie.LocalizedTitle != nil {
+			localized = *movie.LocalizedTitle
+		}
+		if search != "" && !strings.Contains(strings.ToLower(movie.OriginalTitle), search) && !strings.Contains(strings.ToLower(localized), search) {
+			continue
+		}
 		movies = append(movies, movie)
+		if len(movies) == 50 {
+			break
+		}
 	}
 	return movies, rows.Err()
 }

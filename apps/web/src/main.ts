@@ -4,6 +4,9 @@ import App from './App.vue';
 import { setUnauthorizedHandler } from './api/client';
 import { router } from './router';
 import './style.css';
+import './styles/torrents.css';
+import './styles/downloadedFiles.css';
+import './styles/fileImports.css';
 
 setUnauthorizedHandler(() => {
   const current = router.currentRoute.value;

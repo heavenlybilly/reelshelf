@@ -25,9 +25,11 @@ export const ImportMovieSelectionSchema = Type.Union([
       maxLength: 200,
     }),
     releaseYear: ReleaseYearSchema,
-    imdbId: Type.Optional(Type.String({
-      pattern: '^tt[0-9]{7,10}$',
-    })),
+    imdbId: Type.Optional(
+      Type.String({
+        pattern: '^tt[0-9]{7,10}$',
+      }),
+    ),
   }),
   Type.Object({
     mode: Type.Literal('tmdb'),
@@ -86,7 +88,9 @@ export const ImportMoviesSchema = Type.Object({
 });
 export type ImportMovies = Static<typeof ImportMoviesSchema>;
 
-export function isFileImportPreview(value: unknown): value is FileImportPreview {
+export function isFileImportPreview(
+  value: unknown,
+): value is FileImportPreview {
   return Value.Check(FileImportPreviewSchema, value);
 }
 
@@ -108,8 +112,13 @@ export const FileImportJobSchema = Type.Object({
   sourceId: Type.Union([PositiveIdSchema, Type.Null()]),
   targetPath: Type.String(),
   state: Type.Union([
-    Type.Literal('queued'), Type.Literal('running'), Type.Literal('completed'),
-    Type.Literal('error'), Type.Literal('partial'), Type.Literal('recovery_required'), Type.Literal('cancelled'),
+    Type.Literal('queued'),
+    Type.Literal('running'),
+    Type.Literal('completed'),
+    Type.Literal('error'),
+    Type.Literal('partial'),
+    Type.Literal('recovery_required'),
+    Type.Literal('cancelled'),
   ]),
   phase: Type.String(),
   progressPercent: Type.Integer({
@@ -121,6 +130,9 @@ export const FileImportJobSchema = Type.Object({
   }),
   errorMessage: Type.Union([Type.String(), Type.Null()]),
   operationHistoryId: Type.Integer(),
+  createdAt: Type.Integer(),
+  updatedAt: Type.Integer(),
+  completedAt: Type.Union([Type.Integer(), Type.Null()]),
 });
 export type FileImportJob = Static<typeof FileImportJobSchema>;
 export const FileImportJobsSchema = Type.Object({
@@ -139,7 +151,10 @@ export const FileImportAttemptSchema = Type.Object({
   startedAt: Type.Integer(),
   completedAt: Type.Union([Type.Integer(), Type.Null()]),
   state: Type.Union([
-    Type.Literal('running'), Type.Literal('completed'), Type.Literal('error'), Type.Literal('interrupted'),
+    Type.Literal('running'),
+    Type.Literal('completed'),
+    Type.Literal('error'),
+    Type.Literal('interrupted'),
   ]),
   errorMessage: Type.Union([Type.String(), Type.Null()]),
 });
@@ -147,3 +162,9 @@ export const FileImportAttemptsSchema = Type.Object({
   attempts: Type.Array(FileImportAttemptSchema),
 });
 export type FileImportAttempts = Static<typeof FileImportAttemptsSchema>;
+
+export function isFileImportAttempts(
+  value: unknown,
+): value is FileImportAttempts {
+  return Value.Check(FileImportAttemptsSchema, value);
+}

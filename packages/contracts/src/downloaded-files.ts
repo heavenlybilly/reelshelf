@@ -148,7 +148,25 @@ export const DownloadScanSchema = Type.Object({
 });
 export type DownloadScan = Static<typeof DownloadScanSchema>;
 
+export const DownloadedFilesSortSchema = Type.Union([
+  Type.Literal('name'),
+  Type.Literal('name_desc'),
+  Type.Literal('size_asc'),
+  Type.Literal('size_desc'),
+  Type.Literal('modified_asc'),
+  Type.Literal('modified_desc'),
+]);
+export type DownloadedFilesSort = Static<typeof DownloadedFilesSortSchema>;
+
 export const DownloadedFilesListQuerySchema = Type.Object({
+  query: Type.Optional(
+    Type.String({
+      maxLength: 200,
+    }),
+  ),
+  fileType: Type.Optional(DownloadedFileTypeSchema),
+  completeness: Type.Optional(DownloadedFileCompletenessSchema),
+  sort: Type.Optional(DownloadedFilesSortSchema),
   limit: Type.Optional(
     Type.Integer({
       maximum: 500,

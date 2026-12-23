@@ -1,0 +1,335 @@
+/* Independent torrent queue and file index. */
+.legacy-download-link {
+  color: #b6a2dc;
+  font-size: 13px;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.torrent-files-link {
+  display: inline-block;
+  margin-top: 20px;
+}
+.torrent-task-list {
+  border: 1px solid #ffffff12;
+  border-radius: 12px;
+  overflow: hidden;
+}
+.torrent-task-row,
+.downloaded-file-row {
+  display: grid;
+  align-items: center;
+  gap: 20px;
+  padding: 18px;
+  border-bottom: 1px solid #ffffff0f;
+}
+.torrent-task-row {
+  grid-template-columns: minmax(0, 2fr) minmax(100px, 1fr) minmax(
+      100px,
+      1fr
+    ) auto;
+}
+.downloaded-file-row {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+.torrent-task-row:last-child,
+.downloaded-file-row:last-child {
+  border-bottom: 0;
+}
+.torrent-task-info {
+  display: grid;
+  min-width: 0;
+  gap: 5px;
+  overflow-wrap: anywhere;
+}
+.torrent-task-info strong {
+  font-size: 13px;
+}
+.torrent-task-name {
+  background: transparent;
+  padding: 0;
+  border: 0;
+  color: #e8e4ef;
+  font-size: 14px;
+  font-weight: 650;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.torrent-task-name:hover {
+  color: #c5acef;
+  text-decoration: underline;
+}
+.torrent-task-info small,
+.torrent-task-metric small,
+.torrent-task-file small,
+.torrent-section-heading small {
+  color: #a7a0b4;
+  font-size: 12px;
+}
+.torrent-status {
+  color: #b8a5dc;
+  font-size: 12px;
+}
+.torrent-status-warning {
+  color: #d9ad70;
+}
+.torrent-task-error {
+  color: #e79aaa;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.torrent-task-metric {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+.torrent-task-metric strong {
+  font-size: 12px;
+  font-weight: 550;
+  overflow-wrap: anywhere;
+}
+.torrent-progress {
+  display: grid;
+  align-items: center;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 10px;
+}
+.torrent-progress progress {
+  width: 100%;
+  height: 6px;
+  appearance: none;
+  border: 0;
+  border-radius: 999px;
+  background: #ffffff12;
+  overflow: hidden;
+}
+.torrent-progress progress::-webkit-progress-bar {
+  background: #ffffff12;
+}
+.torrent-progress progress::-webkit-progress-value {
+  background: #b49ae8;
+  border-radius: 999px;
+}
+.torrent-progress progress::-moz-progress-bar {
+  background: #b49ae8;
+  border-radius: 999px;
+}
+.torrent-progress strong {
+  font-size: 12px;
+  color: #c6afea;
+}
+.torrent-task-actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  max-width: 170px;
+}
+.torrent-feedback {
+  color: #a7e0c7;
+  margin-bottom: 14px;
+}
+.torrent-task-drawer {
+  position: fixed;
+  inset: 0 0 0 auto;
+  height: 100%;
+  max-height: 100%;
+  width: min(620px, 100%);
+  max-width: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-left: 1px solid #ffffff12;
+  background: #131218;
+  color: #e5e1eb;
+  overflow: auto;
+  box-shadow: -24px 0 70px #00000066;
+}
+.torrent-task-drawer::backdrop {
+  backdrop-filter: blur(6px);
+  background: #08070bb8;
+}
+.torrent-task-drawer .downloads-drawer-header h2 {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.torrent-task-drawer .downloads-drawer-header button {
+  flex-shrink: 0;
+}
+.torrent-task-drawer-content {
+  display: grid;
+  gap: 22px;
+  padding: 24px 26px;
+}
+.torrent-task-drawer-content h3 {
+  font-size: 15px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.torrent-task-form {
+  display: grid;
+  gap: 18px;
+}
+.torrent-field {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.torrent-field span,
+.torrent-removal-options legend {
+  font-weight: 600;
+  font-size: 13px;
+}
+.torrent-field textarea,
+.torrent-field input[type='file'] {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  background: #ffffff06;
+  border: 1px solid #ffffff18;
+  border-radius: 9px;
+  padding: 10px;
+  color: #e5e1eb;
+  font: inherit;
+}
+.torrent-field textarea {
+  resize: vertical;
+}
+.torrent-check-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  font-size: 13px;
+}
+.torrent-check-option input,
+.torrent-file-option input {
+  margin-top: 3px;
+  flex-shrink: 0;
+  accent-color: #b49ae8;
+}
+.torrent-check-option small {
+  display: block;
+  color: #a7a0b4;
+  margin-top: 6px;
+  line-height: 1.4;
+}
+.torrent-section-heading {
+  display: flex;
+  gap: 12px;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.torrent-file-list {
+  display: grid;
+  gap: 0;
+  border: 1px solid #ffffff12;
+  border-radius: 10px;
+  max-height: 350px;
+  overflow: auto;
+}
+.torrent-file-option,
+.torrent-task-file {
+  padding: 11px 12px;
+  border-bottom: 1px solid #ffffff0a;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.torrent-file-option {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: start;
+  font-size: 13px;
+}
+.torrent-file-option small {
+  color: #a7a0b4;
+  white-space: nowrap;
+}
+.torrent-task-file {
+  display: grid;
+  gap: 5px;
+  font-size: 13px;
+}
+.torrent-file-option:last-child,
+.torrent-task-file:last-child {
+  border-bottom: 0;
+}
+.torrent-file-list > p {
+  padding: 12px;
+}
+.torrent-removal-options {
+  display: grid;
+  gap: 14px;
+  border: 0;
+  padding: 0;
+  margin: 0;
+}
+.torrent-removal-options legend {
+  margin-bottom: 12px;
+}
+.torrent-danger-button {
+  border: 1px solid #b75d72;
+  border-radius: 9px;
+  color: #fff;
+  background: #88394d;
+  padding: 12px 16px;
+  font-weight: 600;
+}
+.torrent-danger-button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.torrent-page-controls {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  justify-content: center;
+  margin: 16px 0;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+@media (max-width: 980px) {
+  .torrent-task-row {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  }
+  .torrent-task-info {
+    grid-column: 1 / -1;
+  }
+  .downloaded-file-row .torrent-task-info {
+    grid-column: auto;
+  }
+}
+@media (max-width: 760px) {
+  .navigation {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+  .nav-item {
+    min-width: 0;
+    padding-inline: 5px;
+    gap: 5px;
+    text-align: center;
+  }
+  .nav-item svg {
+    flex-shrink: 0;
+  }
+  .torrent-task-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+  .torrent-task-actions {
+    grid-column: 1 / -1;
+    justify-content: flex-start;
+    max-width: none;
+  }
+  .torrent-task-drawer-content {
+    padding: 20px;
+  }
+}
+@media (min-width: 481px) and (max-width: 620px) {
+  .nav-item {
+    flex-direction: column;
+    font-size: 10px;
+  }
+}
+.nav-item svg {
+  flex-shrink: 0;
+}

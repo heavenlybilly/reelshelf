@@ -5,6 +5,7 @@ import {
   Clapperboard,
   LibraryBig,
   Download,
+  FolderDown,
   Settings2,
   LogOut,
   History,
@@ -81,9 +82,18 @@ async function signOut(): Promise<void> {
           active-class="is-active"
           class="nav-item"
           to="/downloads"
+          :class="{ 'is-active': route.path === '/downloads/legacy' }"
         >
           <Download :size="19" />
           <span>Загрузки</span>
+        </RouterLink>
+        <RouterLink
+          active-class="is-active"
+          class="nav-item"
+          to="/downloaded-files"
+        >
+          <FolderDown :size="19" />
+          <span>Скачанные файлы</span>
         </RouterLink>
         <RouterLink
           active-class="is-active"
