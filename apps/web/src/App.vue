@@ -82,7 +82,6 @@ async function signOut(): Promise<void> {
           active-class="is-active"
           class="nav-item"
           to="/downloads"
-          :class="{ 'is-active': route.path === '/downloads/legacy' }"
         >
           <Download :size="19" />
           <span>Загрузки</span>

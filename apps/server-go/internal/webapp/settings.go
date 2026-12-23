@@ -220,7 +220,7 @@ func (s *Server) runningLibraryOperation() (bool, error) {
  */
 func (s *Server) validatePathChangeData(tx *sql.Tx, media bool) error {
 	var activeJobs int
-	if err := tx.QueryRow(`SELECT count(*) FROM download_jobs WHERE status NOT IN ('completed')`).
+	if err := tx.QueryRow(`SELECT count(*) FROM legacy_download_jobs WHERE status<>'completed' OR add_pending<>0`).
 		Scan(&activeJobs); err != nil {
 		return err
 	}
@@ -248,7 +248,7 @@ func (s *Server) validatePathChangeData(tx *sql.Tx, media bool) error {
 		if activeJobs > 0 || activeImports > 0 {
 			return &HTTPError{
 				"MEDIA_PATH_IN_USE",
-				"Нельзя изменить каталог медиатеки, пока есть активные загрузки, импорт или задачи Transmission. Завершите или удалите их.",
+				"Нельзя изменить каталог медиатеки, пока есть активные загрузки, импорт или задачи Transmission. Завершите текущие операции или проверьте прежние загрузки в истории.",
 				409,
 			}
 		}
@@ -262,7 +262,7 @@ func (s *Server) validatePathChangeData(tx *sql.Tx, media bool) error {
 	if activeJobs+activeTasks+activeImports > 0 {
 		return &HTTPError{
 			"DOWNLOADS_PATH_IN_USE",
-			"Нельзя изменить каталог загрузок, пока есть активные или незавершённые задачи загрузок и Transmission. Завершите или удалите их.",
+			"Нельзя изменить каталог загрузок, пока есть активные или незавершённые задачи загрузок и Transmission. Завершите текущие операции или проверьте прежние загрузки в истории.",
 			409,
 		}
 	}
@@ -295,7 +295,7 @@ func (s *Server) checkTransmissionRootChange(ctx context.Context, current, targe
 	if s.transmission == nil {
 		return nil
 	}
-	snapshot, err := s.transmission.Client.ReadSafetySnapshot(ctx)
+	snapshot, err := s.transmission.ReadSafetySnapshot(ctx)
 	blocked := func() error {
 		return &HTTPError{"STORAGE_PATH_IN_USE", "Не удалось подтвердить независимость каталога от задач Transmission.", 409}
 	}

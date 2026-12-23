@@ -1,5 +1,8 @@
 <script lang="ts" setup>
-import type { OperationHistoryItem } from '@reelshelf/contracts';
+import type {
+  LegacyDownloads,
+  OperationHistoryItem,
+} from '@reelshelf/contracts';
 import {
   AlertCircle,
   Check,
@@ -16,6 +19,7 @@ import ImportJobDrawer from '@/components/fileImports/ImportJobDrawer.vue';
 import type { FileImportJob } from '@reelshelf/contracts';
 
 const operations = ref<OperationHistoryItem[]>([]);
+const legacyDownloads = ref<LegacyDownloads>();
 const loading = ref(true);
 const error = ref('');
 let request: AbortController | null = null;
@@ -82,6 +86,7 @@ async function refresh(replace = false): Promise<void> {
 
     if (request === current && !disposed) {
       operations.value = response.operations;
+      legacyDownloads.value = response.legacyDownloads;
       error.value = '';
     }
   } catch (reason) {
@@ -126,6 +131,48 @@ onBeforeUnmount(() => {
       </button>
     </header>
 
+    <section
+      v-if="
+        legacyDownloads &&
+        (legacyDownloads.totalJobs || legacyDownloads.imports)
+      "
+      class="import-jobs"
+      aria-label="Прежние загрузки"
+    >
+      <h2>Прежние загрузки</h2>
+      <p>
+        Задач: {{ legacyDownloads.totalJobs }} · Файлов:
+        {{ legacyDownloads.files }} · Записей импорта:
+        {{ legacyDownloads.imports }}
+      </p>
+      <p
+        v-if="legacyDownloads.unresolvedCount"
+        class="downloaded-warning"
+        role="status"
+      >
+        Незавершённых задач: {{ legacyDownloads.unresolvedCount }}. Связанные
+        данные защищены; для восстановления требуется проверка прежней базы и
+        файлов.
+      </p>
+      <article
+        v-for="job in legacyDownloads.jobs"
+        :key="job.hash"
+        class="import-job-row"
+      >
+        <div class="import-job-info">
+          <strong>{{ job.title }} ({{ job.year }})</strong>
+          <small>{{ job.hash }}</small>
+          <small>
+            {{ job.status
+            }}{{ job.addPending ? ' · Добавление не подтверждено' : '' }}
+          </small>
+        </div>
+      </article>
+      <p v-if="legacyDownloads.jobs.length < legacyDownloads.unresolvedCount">
+        Показано {{ legacyDownloads.jobs.length }} из
+        {{ legacyDownloads.unresolvedCount }}
+      </p>
+    </section>
     <ImportJobList
       :jobs="imports.jobs.value"
       :error="imports.error.value"

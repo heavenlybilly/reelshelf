@@ -112,7 +112,7 @@ func TestInspectFileUsageCombinesRPCNewModelLegacyAndHardlinks(t *testing.T) {
 	}
 
 	legacyHash := strings.Repeat("d", 40)
-	if _, err := db.Exec(`INSERT INTO download_jobs
+	if _, err := db.Exec(`INSERT INTO legacy_download_jobs
 		(hash, original_title, release_year, selected_file_index, selected_file_name,
 		status, created_at, updated_at)
 		VALUES (?, 'Film', 2016, 0, 'Film (2016).mkv', 'ready', 1, 1)`, legacyHash); err != nil {
@@ -122,12 +122,23 @@ func TestInspectFileUsageCombinesRPCNewModelLegacyAndHardlinks(t *testing.T) {
 	if err != nil || usage.State != UsageTorrentLinked || !containsReason(usage.Reasons, "legacy_job:"+legacyHash+":ready") {
 		t.Fatalf("legacy job not protected: %+v, %v", usage, err)
 	}
-	if _, err := db.Exec(`UPDATE download_jobs SET status = 'completed' WHERE hash = ?`, legacyHash); err != nil {
+	if _, err := db.Exec(`UPDATE legacy_download_jobs SET status = 'completed' WHERE hash = ?`, legacyHash); err != nil {
 		t.Fatal(err)
 	}
 	usage, err = InspectFileUsage(ctx, db, source, roots, target)
 	if err != nil || usage.State != UsageFree {
 		t.Fatalf("completed legacy job blocks: %+v, %v", usage, err)
+	}
+
+	if _, err := db.Exec(`UPDATE legacy_download_jobs SET add_pending=1 WHERE hash=?`, legacyHash); err != nil {
+		t.Fatal(err)
+	}
+	usage, err = InspectFileUsage(ctx, db, source, roots, target)
+	if err != nil || usage.State != UsageTorrentLinked || !containsReason(usage.Reasons, "legacy_job:"+legacyHash+":pending_add") {
+		t.Fatalf("unconfirmed legacy add not protected: %+v, %v", usage, err)
+	}
+	if _, err := db.Exec(`UPDATE legacy_download_jobs SET add_pending=0 WHERE hash=?`, legacyHash); err != nil {
+		t.Fatal(err)
 	}
 
 	stage := filepath.Join(roots.Media, ".reelshelf-torrents", legacyHash, "Film (2016).mkv")
@@ -157,7 +168,7 @@ func TestInspectFileUsageCombinesRPCNewModelLegacyAndHardlinks(t *testing.T) {
 	if err != nil || usage.State != UsageUnknown || !containsReason(usage.Reasons, "owner_marker_unconfirmed:"+legacyHash) {
 		t.Fatalf("stale owner marker not kept uncertain: %+v, %v", usage, err)
 	}
-	if _, err := db.Exec(`UPDATE download_jobs SET status = 'ready' WHERE hash = ?`, legacyHash); err != nil {
+	if _, err := db.Exec(`UPDATE legacy_download_jobs SET status = 'ready' WHERE hash = ?`, legacyHash); err != nil {
 		t.Fatal(err)
 	}
 	usage, err = InspectFileUsage(ctx, db, source, roots, target)

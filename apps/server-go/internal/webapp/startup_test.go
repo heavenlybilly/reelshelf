@@ -28,7 +28,7 @@ func TestServerStartsWhenDownloadsRootIsMissing(t *testing.T) {
 		missing, media); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`INSERT INTO download_jobs
+	if _, err := db.Exec(`INSERT INTO legacy_download_jobs
 		(hash, original_title, release_year, selected_file_index, selected_file_name,
 		status, created_at, updated_at) VALUES (?, 'Film', 2016, 0, 'Film (2016).mkv', 'ready', 1, 1)`,
 		strings.Repeat("a", 40)); err != nil {
@@ -65,7 +65,7 @@ func TestServerStartsWhenDownloadsRootIsMissing(t *testing.T) {
 		t.Fatalf("missing downloads root was created: %v", err)
 	}
 	var status string
-	if err := db.QueryRow(`SELECT status FROM download_jobs WHERE hash = ?`, strings.Repeat("a", 40)).Scan(&status); err != nil || status != "ready" {
+	if err := db.QueryRow(`SELECT status FROM legacy_download_jobs WHERE hash = ?`, strings.Repeat("a", 40)).Scan(&status); err != nil || status != "ready" {
 		t.Fatalf("download job changed: %q, %v", status, err)
 	}
 }

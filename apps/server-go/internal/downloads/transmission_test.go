@@ -10,7 +10,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -494,59 +493,13 @@ func applyWantedRPC(files []rpcTestFile, raw any, wanted bool) {
 	}
 }
 
-func TestRPCProtocolCompatibility(t *testing.T) {
-	for _, version := range []string{"3.0", "4.0", "4.1-beta.2", "4.1"} {
-		t.Run(version, func(t *testing.T) {
-			server := newRPCTestServer(t, version)
-			server.rotateAt = 3
-			client := NewClient(Options{
-				BaseURL: "http://transmission.invalid", Username: "reelshelf", Password: "secret", TimeoutMs: 1000,
-			})
-			server.authorized = true
-			client.http.Transport = server
-			ctx := context.Background()
-			state, err := client.ReadState(ctx, "/downloads", true)
-			if err != nil || state.Connection["status"] != "connected" {
-				t.Fatalf("ReadState: %v, %v", state, err)
-			}
-			torrent, hash := makeMultiTestTorrent(t, []string{"a.mkv", "b.mkv"}, []int{5, 7})
-			added, err := client.Add(ctx, "/downloads", AddInput{
-				OriginalTitle: "Film", ReleaseYear: 2016, SelectedIndex: 1,
-				Metainfo: base64.StdEncoding.EncodeToString(torrent),
-			})
-			if err != nil || added["hash"] != hash {
-				t.Fatalf("Add: %v, %v", added, err)
-			}
-			files, err := client.ReadFiles(ctx, hash)
-			if err != nil || len(files) != 2 || files[1].Name != "Film (2016).mkv" {
-				t.Fatalf("ReadFiles: %+v, %v", files, err)
-			}
-			for _, action := range []string{"start", "stop", "verify", "reannounce"} {
-				if err := client.Action(ctx, action, hash, false); err != nil {
-					t.Fatalf("Action %s: %v", action, err)
-				}
-			}
-			if _, err := client.call(ctx, "torrent-set-location", Object{
-				"ids": []string{hash}, "location": "/media/Film (2016)", "move": true,
-			}); err != nil {
-				t.Fatalf("set-location: %v", err)
-			}
-			if err := client.Action(ctx, "remove", hash, true); err != nil {
-				t.Fatalf("remove: %v", err)
-			}
-			state, err = client.ReadState(ctx, "/downloads", true)
-			if err != nil || len(state.Torrents) != 0 {
-				t.Fatalf("state after remove: %v, %v", state.Torrents, err)
-			}
-		})
-	}
-}
-
 func TestSafetyTorrentsReturnsFreshUnfilteredReadOnlySnapshot(t *testing.T) {
 	for _, version := range []string{"3.0", "4.1"} {
 		t.Run(version, func(t *testing.T) {
 			server := newRPCTestServer(t, version)
-			client := NewClient(Options{BaseURL: "http://transmission.invalid", TimeoutMs: 1000})
+			server.authorized = true
+			server.rotateAt = 3
+			client := NewClient(Options{BaseURL: "http://transmission.invalid", Username: "reelshelf", Password: "secret", TimeoutMs: 1000})
 			client.http.Transport = server
 			labeledHash := strings.Repeat("a", 40)
 			externalHash := strings.Repeat("b", 40)
@@ -565,11 +518,6 @@ func TestSafetyTorrentsReturnsFreshUnfilteredReadOnlySnapshot(t *testing.T) {
 				started: false,
 			}
 
-			display, err := client.ReadState(context.Background(), "/downloads", false)
-			if err != nil || len(display.Torrents) != 1 || display.Torrents[0]["hash"] != labeledHash {
-				t.Fatalf("display state should stay filtered by label: %+v, %v", display.Torrents, err)
-			}
-			server.methods = nil
 			first, err := client.ReadSafetyTorrents(context.Background())
 			if err != nil || len(first) != 2 {
 				t.Fatalf("safety snapshot: %+v, %v", first, err)
@@ -590,7 +538,7 @@ func TestSafetyTorrentsReturnsFreshUnfilteredReadOnlySnapshot(t *testing.T) {
 				t.Fatalf("wanted flags were not preserved: %+v", labeled.Files)
 			}
 
-			// Кеш отображения не должен влиять на свежий снимок безопасности.
+			// Каждый снимок должен отражать актуальное состояние RPC.
 			addedHash := strings.Repeat("c", 40)
 			server.torrents[addedHash] = &rpcTestTorrent{
 				hash: addedHash, name: "Added (2018)", downloadDir: "/downloads/Added (2018)",
@@ -815,30 +763,14 @@ func TestMutatingRPCTimeoutIsNotRetried(t *testing.T) {
 	}
 }
 
-func TestWatcherOnlyAcceptsFullyDownloadedFiles(t *testing.T) {
-	for _, file := range []File{{Size: 0, Progress: 1}, {Size: 10, Downloaded: 9, Progress: 1}, {Size: 10, Downloaded: 10, Progress: 0.5}} {
-		if completeFile(file) {
-			t.Errorf("incomplete file accepted: %+v", file)
-		}
-	}
-	if !completeFile(File{Size: 10, Downloaded: 10, Progress: 1}) {
-		t.Fatal("complete file was rejected")
-	}
-	var err *Error
-	if !errors.As(targetConflict(), &err) || err.Code != "DOWNLOAD_TARGET_CONFLICT" {
-		t.Fatal("wrong error for occupied target")
-	}
-}
-
-// Keep the timeout helper imported in case race tests adjust deadlines.
-var _ = time.Second
-
 func TestIndependentTaskRPCUsesNumericInstanceID(t *testing.T) {
 	for _, version := range []string{"3.0", "4.0", "4.1-beta.2", "4.1"} {
 		t.Run(version, func(t *testing.T) {
 			ctx := context.Background()
 			server := newRPCTestServer(t, version)
-			client := NewClient(Options{BaseURL: "http://transmission.invalid", TimeoutMs: 1000})
+			server.authorized = true
+			server.rotateAt = 3
+			client := NewClient(Options{BaseURL: "http://transmission.invalid", Username: "reelshelf", Password: "secret", TimeoutMs: 1000})
 			client.http.Transport = server
 			data, hash := makeTestTorrent(t, "film.mkv", 4)
 			if err := client.AddTaskPaused(ctx, "/downloads/task", data); err != nil {
@@ -858,8 +790,10 @@ func TestIndependentTaskRPCUsesNumericInstanceID(t *testing.T) {
 			if !server.torrents[hash].started {
 				t.Fatal("wrong instance started")
 			}
-			if err = client.ActionTask(ctx, id, "stop"); err != nil {
-				t.Fatal(err)
+			for _, action := range []string{"stop", "verify", "reannounce"} {
+				if err = client.ActionTask(ctx, id, action); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if err = client.ActionTask(ctx, id, "remove"); err != nil {
 				t.Fatal(err)
@@ -869,4 +803,21 @@ func TestIndependentTaskRPCUsesNumericInstanceID(t *testing.T) {
 			}
 		})
 	}
+}
+
+func anyStrings(values []any) []string {
+	var result []string
+	for _, value := range values {
+		if text, ok := value.(string); ok {
+			result = append(result, text)
+		}
+	}
+	return result
+}
+func stringSliceAny(values []string) []any {
+	result := make([]any, len(values))
+	for i, value := range values {
+		result[i] = value
+	}
+	return result
 }

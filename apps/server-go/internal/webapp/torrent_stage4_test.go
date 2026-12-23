@@ -16,16 +16,33 @@ import (
 )
 
 type taskRPC struct {
-	remote       *downloads.SafetyTorrent
-	hash         string
-	removed      bool
-	loseResponse bool
-	loseAdd      bool
-	failAdd      bool
-	files        []downloads.SafetyTorrentFile
+	remote                 *downloads.SafetyTorrent
+	hash                   string
+	removed                bool
+	loseResponse           bool
+	loseAdd                bool
+	failAdd                bool
+	files                  []downloads.SafetyTorrentFile
+	stopDelay, removeDelay int
+	stopReads, removeReads int
+	stopCalls, removeCalls int
+	replaceOnStop          bool
 }
 
 func (r *taskRPC) ReadSafetySnapshot(context.Context) (downloads.SafetySnapshot, error) {
+	if r.stopReads > 0 {
+		r.stopReads--
+		if r.stopReads == 0 && r.remote != nil {
+			r.remote.Status = 0
+		}
+	}
+	if r.removeReads > 0 {
+		r.removeReads--
+		if r.removeReads == 0 {
+			r.remote = nil
+			r.removed = true
+		}
+	}
 	s := downloads.SafetySnapshot{IncompleteDirKnown: true}
 	if r.remote != nil {
 		s.Torrents = []downloads.SafetyTorrent{*r.remote}
@@ -69,10 +86,23 @@ func (r *taskRPC) ActionTask(_ context.Context, id int64, action string) error {
 	case "start":
 		r.remote.Status = 4
 	case "stop":
-		r.remote.Status = 0
+		r.stopCalls++
+		if r.replaceOnStop {
+			r.remote.RPCID++
+		}
+		if r.stopDelay > 0 {
+			r.stopReads = r.stopDelay
+		} else {
+			r.remote.Status = 0
+		}
 	case "remove":
-		r.remote = nil
-		r.removed = true
+		r.removeCalls++
+		if r.removeDelay > 0 {
+			r.removeReads = r.removeDelay
+		} else {
+			r.remote = nil
+			r.removed = true
+		}
 		if r.loseResponse {
 			return context.DeadlineExceeded
 		}
@@ -340,7 +370,7 @@ func TestStage4PendingAddRecovery(t *testing.T) {
 	}
 }
 
-func TestStage4MultipleFilesAndLegacyIsolation(t *testing.T) {
+func TestStage4MultipleFiles(t *testing.T) {
 	ctx := context.Background()
 	db, err := OpenDatabase(filepath.Join(t.TempDir(), "db.sqlite"), "../../migrations")
 	if err != nil {
@@ -371,8 +401,63 @@ func TestStage4MultipleFilesAndLegacyIsolation(t *testing.T) {
 	if task.TotalBytes != 9 || !rpc.remote.Files[0].Wanted || !rpc.remote.Files[1].Wanted || rpc.remote.Files[2].Wanted {
 		t.Fatalf("wrong selection %+v %+v", task, rpc.remote.Files)
 	}
-	legacy := downloads.Service{DB: db, Gate: gate}
-	if err = legacy.Control(ctx, "remove", task.Hash); err == nil {
-		t.Fatal("legacy API can remove independent task")
+
+}
+
+func TestStage8CRemovalWaitsForRPCConfirmation(t *testing.T) {
+	for _, changed := range []bool{false, true} {
+		t.Run(fmt.Sprint(changed), func(t *testing.T) {
+			ctx := context.Background()
+			db, err := OpenDatabase(filepath.Join(t.TempDir(), "db.sqlite"), "../../migrations")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			root := t.TempDir()
+			if _, err = db.Exec(`UPDATE app_settings SET downloads_path=? WHERE id=1`, root); err != nil {
+				t.Fatal(err)
+			}
+			data := []byte("d4:infod6:lengthi4e4:name8:film.mkvee")
+			preview, err := downloads.ParseTorrent(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rpc := &taskRPC{hash: preview.Hash, stopDelay: 3, removeDelay: 3, replaceOnStop: changed}
+			svc := &torrents.Service{DB: db, RPC: rpc, Gate: oplock.New()}
+			task, err := svc.Add(ctx, torrents.AddInput{Hash: preview.Hash, Selected: []int{0}, Torrent: data})
+			if err != nil {
+				t.Fatal(err)
+			}
+			source := filepath.Join(task.Directory, "film.mkv")
+			if err = os.WriteFile(source, []byte("film"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			rpc.remote.Files[0].Downloaded = 4
+			rpc.remote.Files[0].Progress = 1
+			rpc.remote.Status = 6
+			confirmation, err := svc.Preview(ctx, task.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = svc.Remove(ctx, task.ID, task.Revision, "keep_files", confirmation.Token)
+			if changed {
+				if err == nil || rpc.stopCalls != 1 || rpc.removeCalls != 0 || rpc.removed {
+					t.Fatalf("changed RPC instance advanced removal: %v", err)
+				}
+				if content, readErr := os.ReadFile(source); readErr != nil || string(content) != "film" {
+					t.Fatalf("changed instance modified source: %q %v", content, readErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rpc.stopCalls != 1 || rpc.removeCalls != 1 || !rpc.removed {
+				t.Fatalf("unexpected mutation calls: stop=%d remove=%d removed=%t", rpc.stopCalls, rpc.removeCalls, rpc.removed)
+			}
+			if content, err := os.ReadFile(source); err != nil || string(content) != "film" {
+				t.Fatalf("released file changed: %q %v", content, err)
+			}
+		})
 	}
 }

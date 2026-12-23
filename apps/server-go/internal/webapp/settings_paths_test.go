@@ -129,7 +129,7 @@ func (a *settingsTestApp) insertMediaFile(trashed bool) {
 
 func (a *settingsTestApp) insertJob(hash, status string) {
 	a.t.Helper()
-	_, err := a.db.Exec(`INSERT INTO download_jobs
+	_, err := a.db.Exec(`INSERT INTO legacy_download_jobs
 		(hash, original_title, release_year, selected_file_index, selected_file_name,
 		status, created_at, updated_at)
 		VALUES (?, 'Film', 2016, 0, 'Film (2016).mkv', ?, 1, 1)`, hash, status)
@@ -259,7 +259,12 @@ func TestSettingsPathChangeBlockedByLibraryTrashAndActiveDownloads(t *testing.T)
 	app.insertJob(strings.Repeat("a", 40), "seeding_library")
 	expectSettingsCode(t, app.putPath(true, newMedia, http.StatusConflict), "MEDIA_PATH_IN_USE")
 	expectSettingsCode(t, app.putPath(false, newDownloads, http.StatusConflict), "DOWNLOADS_PATH_IN_USE")
-	if _, err := app.db.Exec("DELETE FROM download_jobs"); err != nil {
+	if _, err := app.db.Exec(`UPDATE legacy_download_jobs SET status='completed',add_pending=1`); err != nil {
+		t.Fatal(err)
+	}
+	expectSettingsCode(t, app.putPath(true, newMedia, http.StatusConflict), "MEDIA_PATH_IN_USE")
+	expectSettingsCode(t, app.putPath(false, newDownloads, http.StatusConflict), "DOWNLOADS_PATH_IN_USE")
+	if _, err := app.db.Exec("DELETE FROM legacy_download_jobs"); err != nil {
 		t.Fatal(err)
 	}
 

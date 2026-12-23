@@ -5,16 +5,13 @@ import (
 	"io"
 	"net/http"
 	"regexp"
-	"strconv"
 	"strings"
 	"unicode/utf16"
 
-	"reelshelf/server/internal/downloads"
 	"reelshelf/server/internal/library"
 )
 
 var imdbPattern = regexp.MustCompile(`^tt[0-9]{7,10}$`)
-var hashPattern = regexp.MustCompile(`^[a-fA-F0-9]{40}([a-fA-F0-9]{24})?$`)
 
 func (s *Server) registerLibrary() {
 	for _, route := range []struct {
@@ -96,121 +93,18 @@ func (s *Server) registerLibrary() {
 	})
 }
 
-func (s *Server) registerDownloads() {
-	s.route("GET /api/downloads", 200, func(_ http.ResponseWriter, r *http.Request) (any, error) {
-		if s.transmission == nil {
-			return object{"connection": object{"freeSpaceBytes": nil, "message": "Подключение Transmission не настроено.",
-				"staleSince": nil, "status": "not_configured", "version": nil}, "torrents": []any{}}, nil
-		}
-		return s.transmission.View(r.Context()), nil
-	})
-	s.route("POST /api/downloads/preview", 200, func(w http.ResponseWriter, r *http.Request) (any, error) {
-		data, _, err := readTorrentForm(w, r)
-		if err != nil {
-			return nil, err
-		}
-		return downloads.ParseTorrent(data)
-	})
-	s.route("POST /api/downloads", 200, s.addTorrent)
-	s.route("GET /api/downloads/{hash}/{resource}", 200, func(_ http.ResponseWriter, r *http.Request) (any, error) {
-		if r.PathValue("resource") != "files" {
-			return nil, notFound()
-		}
-		hash, err := validHash(r.PathValue("hash"))
-		if err != nil {
-			return nil, err
-		}
-		if s.transmission == nil {
-			return nil, transmissionNotConfigured()
-		}
-		return s.transmission.Client.ReadFiles(r.Context(), hash)
-	})
-	for _, action := range []string{"stop", "start", "verify", "reannounce", "remove", "finish", "keep-seeding", "move-and-seed",
-		"delete-download", "recover-orphan", "delete-orphan", "dismiss-missing", "retry-import"} {
-		s.route("POST /api/downloads/{hash}/"+action, 200, func(_ http.ResponseWriter, r *http.Request) (any, error) {
-			hash, err := validHash(r.PathValue("hash"))
-			if err != nil {
-				return nil, err
-			}
-			if s.transmission == nil {
-				return nil, transmissionNotConfigured()
-			}
-			if !s.lockDownload(hash) {
-				return nil, downloadInProgress()
-			}
-			defer s.unlockDownload(hash)
-			ctx := r.Context()
-			switch action {
-			case "finish", "move-and-seed", "retry-import":
-				// A browser disconnect must not interrupt a move that has started.
-				ctx = s.ctx
-			}
-			return object{"accepted": true}, s.transmission.Control(ctx, action, hash)
-		})
+// Old clients must refresh before performing any download action. The old
+// hash-based endpoints deliberately never dispatch to numeric-ID tasks.
+func (s *Server) registerRetiredDownloads() {
+	retired := func(_ http.ResponseWriter, _ *http.Request) (any, error) {
+		return nil, &HTTPError{"DOWNLOAD_API_RETIRED", "Обновите страницу. Используйте разделы «Загрузки» и «Скачанные файлы».", http.StatusGone}
 	}
-	s.route("GET /api/downloads/tmdb/search", 200, s.searchTMDB)
-	s.route("GET /api/downloads/tmdb/{id}", 200, s.detailTMDB)
-}
-
-func (s *Server) lockDownload(hash string) bool {
-	s.activeMu.Lock()
-	defer s.activeMu.Unlock()
-	if s.activeDownloads[hash] {
-		return false
-	}
-	s.activeDownloads[hash] = true
-	return true
-}
-func (s *Server) unlockDownload(hash string) {
-	s.activeMu.Lock()
-	defer s.activeMu.Unlock()
-	delete(s.activeDownloads, hash)
-}
-func downloadInProgress() error {
-	return &HTTPError{"DOWNLOAD_ACTION_IN_PROGRESS", "Дождитесь завершения текущего действия с загрузкой.", 409}
-}
-
-func validHash(hash string) (string, error) {
-	if !hashPattern.MatchString(hash) {
-		return "", invalidRequest()
-	}
-	return strings.ToLower(hash), nil
+	s.route("/api/downloads", 200, retired)
+	s.route("/api/downloads/", 200, retired)
 }
 
 func transmissionNotConfigured() error {
 	return &HTTPError{"TRANSMISSION_NOT_CONFIGURED", "Подключение Transmission не настроено.", 503}
-}
-
-func (s *Server) addTorrent(w http.ResponseWriter, r *http.Request) (any, error) {
-	data, fields, err := readTorrentForm(w, r)
-	if err != nil {
-		return nil, err
-	}
-	year, err := strconv.Atoi(fields["releaseYear"])
-	if err != nil {
-		return nil, &HTTPError{"MOVIE_YEAR_INVALID", "Укажите корректный год выпуска фильма.", 400}
-	}
-	index, err := strconv.Atoi(fields["selectedFileIndex"])
-	if err != nil {
-		return nil, &HTTPError{"TORRENT_FILE_SELECTION_INVALID", "Выберите видеофайл из содержимого торрента.", 400}
-	}
-	var tmdb *int64
-	if raw := fields["tmdbId"]; raw != "" {
-		n, err := positiveID(raw)
-		if err != nil {
-			return nil, &HTTPError{"TMDB_ID_INVALID", "Укажите корректный TMDB ID.", 400}
-		}
-		tmdb = &n
-	}
-	if s.transmission == nil {
-		return nil, transmissionNotConfigured()
-	}
-	hash := fields["infoHash"]
-	if !s.lockDownload(hash) {
-		return nil, downloadInProgress()
-	}
-	defer s.unlockDownload(hash)
-	return s.transmission.Add(r.Context(), downloads.AddDownload{Hash: hash, Title: fields["originalTitle"], Year: year, Index: index, TMDB: tmdb, Torrent: data})
 }
 
 func readTorrentForm(w http.ResponseWriter, r *http.Request) ([]byte, map[string]string, error) {

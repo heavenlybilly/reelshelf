@@ -31,8 +31,34 @@ export const OperationHistoryItemSchema = Type.Object({
   ]),
 });
 
+export const LegacyDownloadsSchema = Type.Object({
+  totalJobs: Type.Integer({
+    minimum: 0,
+  }),
+  files: Type.Integer({
+    minimum: 0,
+  }),
+  imports: Type.Integer({
+    minimum: 0,
+  }),
+  unresolvedCount: Type.Integer({
+    minimum: 0,
+  }),
+  jobs: Type.Array(
+    Type.Object({
+      hash: Type.String(),
+      title: Type.String(),
+      year: Type.Integer(),
+      status: Type.String(),
+      addPending: Type.Boolean(),
+    }),
+  ),
+});
+export type LegacyDownloads = Static<typeof LegacyDownloadsSchema>;
+
 export const OperationHistorySchema = Type.Object({
   operations: Type.Array(OperationHistoryItemSchema),
+  legacyDownloads: Type.Optional(LegacyDownloadsSchema),
 });
 
 export type OperationHistoryItem = Static<typeof OperationHistoryItemSchema>;

@@ -30,7 +30,7 @@ export const router = createRouter({
     },
     {
       path: '/downloads/legacy',
-      component: () => import('./views/LegacyDownloadsView.vue'),
+      redirect: '/downloads',
     },
     {
       path: '/downloaded-files',

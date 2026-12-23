@@ -148,7 +148,7 @@ func TestStage6DImportReleasedTorrent(t *testing.T) {
 	}
 }
 
-func TestStage6DReservationsProtectLibraryAndLegacy(t *testing.T) {
+func TestStage6DReservationsProtectLibrary(t *testing.T) {
 	app, _ := newDownloadsOperationApp(t)
 	target := "Film (2016)/Film (2016).mkv"
 	path := filepath.Join(app.media, target)
@@ -175,15 +175,8 @@ func TestStage6DReservationsProtectLibraryAndLegacy(t *testing.T) {
 	expectSettingsCode(t, app.downloadedRequest(t, http.MethodPut, route+"/rename", `{"originalTitle":"Changed","releaseYear":2016}`, true, true, http.StatusConflict), "MEDIA_IMPORT_INCOMPLETE")
 	expectSettingsCode(t, app.downloadedRequest(t, http.MethodDelete, route, "", true, true, http.StatusConflict), "MEDIA_IMPORT_INCOMPLETE")
 	expectSettingsCode(t, app.downloadedRequest(t, http.MethodPut, route+"/movie", `{"originalTitle":"Changed","releaseYear":2016}`, true, true, http.StatusConflict), "MEDIA_IMPORT_INCOMPLETE")
-	data := []byte("d4:infod6:lengthi4e4:name8:film.mkvee")
-	torrent, err := downloads.ParseTorrent(data)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = app.app.transmission.Add(context.Background(), downloads.AddDownload{Hash: torrent.Hash, Title: "Film", Year: 2016, Index: 0, Torrent: data})
-	if public, ok := err.(*downloads.Error); !ok || public.Code != "DOWNLOAD_IMPORT_RESERVED" {
-		t.Fatalf("legacy reservation: %v", err)
-	}
+	expectSettingsCode(t, app.downloadedRequest(t, http.MethodPost, "/api/downloads", "", true, true, http.StatusGone), "DOWNLOAD_API_RETIRED")
+	var err error
 	if _, err = os.Stat(path); err != nil {
 		t.Fatal(err)
 	}

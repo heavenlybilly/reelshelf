@@ -13,13 +13,11 @@ import (
 const torrentStagingDirectory = ".reelshelf-torrents"
 
 type linkedDownloadJob struct {
-	hash         string
-	title        string
-	status       string
-	year         int
-	attempts     int
-	mediaFileID  sql.NullInt64
-	selectedSize int64
+	hash        string
+	title       string
+	status      string
+	year        int
+	mediaFileID sql.NullInt64
 }
 
 func (j linkedDownloadJob) canonicalName() string {
@@ -31,19 +29,19 @@ func torrentLinkError(status string) error {
 	case "importing", "error":
 		return &apiError{
 			"MEDIA_IMPORT_INCOMPLETE",
-			"Фильм связан с незавершённым импортом загрузки. Повторите или удалите задачу импорта в разделе «Загрузки», затем повторите операцию.",
+			"Фильм связан с незавершённым прежним импортом. Проверьте прежние загрузки в истории операций.",
 			409,
 		}
 	case "completed":
 		return &apiError{
 			"MEDIA_TORRENT_LINKED",
-			"Файл связан жёсткой ссылкой со служебным каталогом раздачи. Дождитесь очистки задачи в разделе «Загрузки» и повторите операцию.",
+			"Файл связан жёсткой ссылкой со служебным каталогом прежней раздачи. Требуется проверка связанных файлов.",
 			409,
 		}
 	default:
 		return &apiError{
 			"MEDIA_TORRENT_ACTIVE",
-			"Фильм связан с активной раздачей или импортом Transmission. Завершите раздачу действием «Завершить раздачу» в разделе «Загрузки» и повторите операцию.",
+			"Фильм связан с прежней раздачей или импортом. Проверьте прежние загрузки в истории операций.",
 			409,
 		}
 	}
@@ -86,11 +84,9 @@ func (s *service) ensureMediaFileNotLinked(root string, fileID int64, file opera
 		}
 	}
 
-	rows, err := s.db.Query(`SELECT j.hash, j.original_title, j.release_year, j.status,
-		j.media_file_id, j.attempt_count,
-		coalesce((SELECT f.size_bytes FROM download_job_files f
-			WHERE f.download_hash = j.hash AND f.file_index = j.selected_file_index), 0)
-		FROM download_jobs j`)
+	rows, err := s.db.Query(`SELECT hash, original_title, release_year,
+		CASE WHEN status='completed' AND add_pending<>0 THEN 'pending_add' ELSE status END, media_file_id
+		FROM legacy_download_jobs`)
 	if err != nil {
 		return err
 	}
@@ -99,7 +95,7 @@ func (s *service) ensureMediaFileNotLinked(root string, fileID int64, file opera
 	for rows.Next() {
 		var job linkedDownloadJob
 		if err := rows.Scan(&job.hash, &job.title, &job.year, &job.status,
-			&job.mediaFileID, &job.attempts, &job.selectedSize); err != nil {
+			&job.mediaFileID); err != nil {
 			rows.Close()
 			return err
 		}
@@ -118,7 +114,7 @@ func (s *service) ensureMediaFileNotLinked(root string, fileID int64, file opera
 			return torrentLinkError(job.status)
 		}
 		switch job.status {
-		case "importing", "error", "seeding_library":
+		case "importing", "error", "seeding_library", "pending_add":
 			canonical := job.canonicalName()
 			for _, path := range candidates {
 				if pathMatchesCanonical(path, canonical) {

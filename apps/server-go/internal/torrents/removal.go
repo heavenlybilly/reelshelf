@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"reelshelf/server/internal/downloads"
 	"reelshelf/server/internal/fileguard"
@@ -93,14 +94,11 @@ func (s *Service) beginRemoval(ctx context.Context, t Task, mode, confirmation s
 		if err = s.RPC.ActionTask(ctx, remote.RPCID, "stop"); err != nil {
 			return err
 		}
-		snapshot, err = s.snapshot(ctx)
+		snapshot, err = s.waitForTaskState(ctx, t, remote.RPCID, false)
 		if err != nil {
 			return err
 		}
 		remote = find(snapshot, t.Hash)
-		if !matches(t, remote) || remote.Status != 0 {
-			return conflict("Остановка задачи не подтверждена.")
-		}
 	}
 	files, err := s.manifestFor(ctx, t, snapshot, remote, mode == "delete_files")
 	if err != nil {
@@ -130,6 +128,47 @@ func (s *Service) beginRemoval(ctx context.Context, t Task, mode, confirmation s
 		}
 	}
 	return s.persistRemoval(ctx, t, mode, files, remote)
+}
+
+// Transmission accepts stop/remove before the new state is visible in RPC.
+// Poll fresh read-only snapshots, never repeat a mutation while waiting. A
+// changed instance or missing stop target must leave its files untouched.
+func (s *Service) waitForTaskState(ctx context.Context, t Task, rpcID int64, removed bool) (downloads.SafetySnapshot, error) {
+	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	message := "Остановка задачи не подтверждена."
+	if removed {
+		message = "Удаление задачи не подтверждено."
+	}
+	for {
+		snapshot, err := s.snapshot(waitCtx)
+		if err != nil {
+			if waitCtx.Err() != nil && ctx.Err() == nil {
+				return snapshot, conflict(message)
+			}
+			return snapshot, err
+		}
+		remote := find(snapshot, t.Hash)
+		if removed && remote == nil {
+			return snapshot, nil
+		}
+		if !matches(t, remote) || remote.RPCID != rpcID {
+			return snapshot, conflict("Экземпляр задачи изменился при подтверждении операции.")
+		}
+		if !removed && remote.Status == 0 {
+			return snapshot, nil
+		}
+		select {
+		case <-waitCtx.Done():
+			if ctx.Err() != nil {
+				return snapshot, ctx.Err()
+			}
+			return snapshot, conflict(message)
+		case <-ticker.C:
+		}
+	}
 }
 
 func (s *Service) persistRemoval(ctx context.Context, t Task, mode string, files []RemovalFile, remote *downloads.SafetyTorrent) error {
@@ -192,12 +231,9 @@ func (s *Service) finishRemoval(ctx context.Context, t Task) error {
 		if err = s.RPC.ActionTask(ctx, remote.RPCID, "remove"); err != nil {
 			return err
 		}
-		snapshot, err = s.snapshot(ctx)
+		snapshot, err = s.waitForTaskState(ctx, t, remote.RPCID, true)
 		if err != nil {
 			return err
-		}
-		if find(snapshot, t.Hash) != nil {
-			return conflict("Удаление задачи не подтверждено.")
 		}
 		if err = s.verifyExclusive(t, snapshot); err != nil {
 			return err

@@ -333,8 +333,3 @@ func (c *Client) setProtocolLocked(mode protocolMode, version string, number int
 func unavailableTransmission() error {
 	return &Error{"TRANSMISSION_UNAVAILABLE", "Не удалось подключиться к Transmission.", 503}
 }
-
-func transmissionUnavailable(err error) bool {
-	var public *Error
-	return errors.As(err, &public) && public.Code == "TRANSMISSION_UNAVAILABLE"
-}

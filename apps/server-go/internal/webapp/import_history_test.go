@@ -55,14 +55,14 @@ func TestImportedMovieDeletionAndScanPreserveDownloadHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now().UnixMilli()
-	if _, err := db.Exec(`INSERT INTO download_jobs
+	if _, err := db.Exec(`INSERT INTO legacy_download_jobs
 		(hash, original_title, release_year, selected_file_index, selected_file_name,
 		status, tmdb_id, created_at, updated_at, media_file_id)
 		VALUES ('hash-scan', 'Film', 2016, 0, 'Film (2016).mkv', 'completed', NULL, ?, ?, ?)`,
 		now, now, mediaID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`INSERT INTO download_job_files (download_hash, file_index, name, size_bytes, wanted)
+	if _, err := db.Exec(`INSERT INTO legacy_download_job_files (download_hash, file_index, name, size_bytes, wanted)
 		VALUES ('hash-scan', 0, 'Film (2016).mkv', 5, 1)`); err != nil {
 		t.Fatal(err)
 	}
@@ -78,10 +78,10 @@ func TestImportedMovieDeletionAndScanPreserveDownloadHistory(t *testing.T) {
 		t.Fatalf("media file after manual removal: %d, %v", count, err)
 	}
 	var mediaFile sql.NullInt64
-	if err := db.QueryRow(`SELECT media_file_id FROM download_jobs WHERE hash = 'hash-scan'`).Scan(&mediaFile); err != nil || mediaFile.Valid {
+	if err := db.QueryRow(`SELECT media_file_id FROM legacy_download_jobs WHERE hash = 'hash-scan'`).Scan(&mediaFile); err != nil || mediaFile.Valid {
 		t.Fatalf("download job after scan: %v, %v", mediaFile, err)
 	}
-	if err := db.QueryRow(`SELECT count(*) FROM download_job_files WHERE download_hash = 'hash-scan'`).Scan(&count); err != nil || count != 1 {
+	if err := db.QueryRow(`SELECT count(*) FROM legacy_download_job_files WHERE download_hash = 'hash-scan'`).Scan(&count); err != nil || count != 1 {
 		t.Fatalf("download files after scan: %d, %v", count, err)
 	}
 
@@ -98,14 +98,14 @@ func TestImportedMovieDeletionAndScanPreserveDownloadHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	trashID, _ := row.LastInsertId()
-	if _, err := db.Exec(`INSERT INTO download_jobs
+	if _, err := db.Exec(`INSERT INTO legacy_download_jobs
 		(hash, original_title, release_year, selected_file_index, selected_file_name,
 		status, tmdb_id, created_at, updated_at, media_file_id)
 		VALUES ('hash-delete', 'Film', 2016, 0, 'Film (2016).mkv', 'completed', NULL, ?, ?, ?)`,
 		now, now, trashID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`INSERT INTO download_job_files (download_hash, file_index, name, size_bytes, wanted)
+	if _, err := db.Exec(`INSERT INTO legacy_download_job_files (download_hash, file_index, name, size_bytes, wanted)
 		VALUES ('hash-delete', 0, 'Film (2016).mkv', 7, 1)`); err != nil {
 		t.Fatal(err)
 	}
@@ -115,10 +115,10 @@ func TestImportedMovieDeletionAndScanPreserveDownloadHistory(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(media, filepath.FromSlash(trashRelative))); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("trashed file still exists: %v", err)
 	}
-	if err := db.QueryRow(`SELECT media_file_id FROM download_jobs WHERE hash = 'hash-delete'`).Scan(&mediaFile); err != nil || mediaFile.Valid {
+	if err := db.QueryRow(`SELECT media_file_id FROM legacy_download_jobs WHERE hash = 'hash-delete'`).Scan(&mediaFile); err != nil || mediaFile.Valid {
 		t.Fatalf("download job after delete: %v, %v", mediaFile, err)
 	}
-	if err := db.QueryRow(`SELECT count(*) FROM download_job_files WHERE download_hash = 'hash-delete'`).Scan(&count); err != nil || count != 1 {
+	if err := db.QueryRow(`SELECT count(*) FROM legacy_download_job_files WHERE download_hash = 'hash-delete'`).Scan(&count); err != nil || count != 1 {
 		t.Fatalf("download files after delete: %d, %v", count, err)
 	}
 }

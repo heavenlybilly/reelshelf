@@ -44,11 +44,11 @@ services:
       WHITELIST: 172.*.*.*
     volumes:
       - transmission-config:/config
+      - ./scripts/transmission-init.sh:/custom-cont-init.d/10-reelshelf.sh:ro
       - ./data/downloads:/data/downloads
-      # Transmission uses /downloads/incomplete for partial data. Its default
-      # /downloads/complete remains a compatibility directory only: ReelShelf
-      # assigns every torrent an explicit /data/downloads/Title (Year) path.
-      # Both paths intentionally reference the same host filesystem.
+      # ReelShelf uses a dedicated /data/downloads directory for each task.
+      # /downloads remains an alias for the same host filesystem and the
+      # defaults expected by the Transmission image.
       - ./data/downloads:/downloads
       - ./data/media:/data/media
       - ./data/watch:/watch

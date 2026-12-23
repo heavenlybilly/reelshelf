@@ -45,10 +45,11 @@ export function blockingReason(code: string): string {
     case 'torrent_task':
     case 'torrent_link':
     case 'torrent_file':
-    case 'legacy_job':
     case 'owner_marker':
     case 'torrent_incomplete_dir':
       return 'Файл защищён активной торрент-задачей.';
+    case 'legacy_job':
+      return 'Файл связан с прежней загрузкой. Проверьте историю операций.';
     case 'ambiguous_link':
     case 'owner_marker_unconfirmed':
     case 'torrent_download_dir_unknown':

@@ -39,26 +39,24 @@ type HTTPError struct {
 func (e *HTTPError) Error() string { return e.Message }
 
 type Server struct {
-	config          Config
-	db              *sql.DB
-	library         *library.Service
-	downloaded      *downloadedfiles.Service
-	imports         *fileimports.Service
-	torrents        *torrents.Service
-	transmission    *downloads.Service
-	storage         *storage.Guard
-	tmdb            *metadata
-	authLimiter     *authLimiter
-	dummyHash       string
-	trustedProxies  []*net.IPNet
-	activeMu        sync.Mutex
-	activeDownloads map[string]bool
-	ctx             context.Context
-	cancel          context.CancelFunc
-	background      sync.WaitGroup
-	tmdbQueue       chan struct{}
-	requestID       atomic.Uint64
-	mux             *http.ServeMux
+	config         Config
+	db             *sql.DB
+	library        *library.Service
+	downloaded     *downloadedfiles.Service
+	imports        *fileimports.Service
+	torrents       *torrents.Service
+	transmission   *downloads.Client
+	storage        *storage.Guard
+	tmdb           *metadata
+	authLimiter    *authLimiter
+	dummyHash      string
+	trustedProxies []*net.IPNet
+	ctx            context.Context
+	cancel         context.CancelFunc
+	background     sync.WaitGroup
+	tmdbQueue      chan struct{}
+	requestID      atomic.Uint64
+	mux            *http.ServeMux
 }
 
 func New(config Config, db *sql.DB) (*Server, error) {
@@ -91,8 +89,8 @@ func New(config Config, db *sql.DB) (*Server, error) {
 		fmt.Fprintln(os.Stderr, "storage mount identity:", err)
 	}
 	s := &Server{config: config, db: db, ctx: ctx, cancel: cancel, mux: http.NewServeMux(),
-		authLimiter: newAuthLimiter(authMaxActive, authMaxWaiting), activeDownloads: make(map[string]bool),
-		tmdbQueue: make(chan struct{}, 1), storage: guard, trustedProxies: trustedProxies}
+		authLimiter: newAuthLimiter(authMaxActive, authMaxWaiting),
+		tmdbQueue:   make(chan struct{}, 1), storage: guard, trustedProxies: trustedProxies}
 	settings, err := s.readSettings()
 	if err != nil {
 		cancel()
@@ -154,27 +152,10 @@ func New(config Config, db *sql.DB) (*Server, error) {
 			}
 		})
 	}
-	if config.Transmission.BaseURL != "" {
-		s.transmission = &downloads.Service{
-			DB: db, Client: downloads.NewClient(config.Transmission),
-			Scan: s.library.WaitForScan, ScanLocked: s.library.WaitForScanLocked,
-			RecoverLocked: s.library.RecoverDeferredLocked,
-			Storage:       guard, Gate: s.library.Gate(),
-		}
-		if err := s.transmission.Prepare(); err != nil {
-			var unavailable *downloads.Error
-			if !errors.As(err, &unavailable) || unavailable.Code != "DOWNLOADS_UNAVAILABLE" {
-				cancel()
-				s.background.Wait()
-				return nil, err
-			}
-			fmt.Fprintln(os.Stderr, "downloads prepare:", err)
-		}
-		s.background.Go(func() { s.transmission.Watch(ctx) })
-	}
 	var torrentSource fileguard.TorrentSource
-	if s.transmission != nil {
-		torrentSource = s.transmission.Client
+	if config.Transmission.BaseURL != "" {
+		s.transmission = downloads.NewClient(config.Transmission)
+		torrentSource = s.transmission
 	}
 	s.downloaded, err = downloadedfiles.New(ctx, db, torrentSource, guard, s.library.Gate())
 	if err != nil {
@@ -188,7 +169,7 @@ func New(config Config, db *sql.DB) (*Server, error) {
 	}
 	s.background.Go(func() { s.imports.Watch(ctx) })
 	if s.transmission != nil {
-		s.torrents = &torrents.Service{DB: db, RPC: s.transmission.Client, Storage: guard, Gate: s.library.Gate(), Scan: func() error { return s.downloaded.WaitForScan("manual") }}
+		s.torrents = &torrents.Service{DB: db, RPC: s.transmission, Storage: guard, Gate: s.library.Gate(), Scan: func() error { return s.downloaded.WaitForScan("manual") }}
 		s.background.Go(func() { s.torrents.Watch(ctx) })
 	}
 	s.background.Go(func() { s.library.Schedule(time.Duration(settings.ScanIntervalSeconds) * time.Second) })
@@ -449,12 +430,19 @@ func (s *Server) registerRoutes() {
 		err := s.db.QueryRow(`SELECT json_object('operations', json_group_array(json_object(
 			'id', id, 'type', type, 'title', title, 'target', target, 'status', status, 'errorMessage', error_message,
 			'createdAt', strftime('%Y-%m-%dT%H:%M:%fZ', created_at/1000.0, 'unixepoch'),
-			'completedAt', strftime('%Y-%m-%dT%H:%M:%fZ', completed_at/1000.0, 'unixepoch'))))
+			'completedAt', strftime('%Y-%m-%dT%H:%M:%fZ', completed_at/1000.0, 'unixepoch'))),
+			'legacyDownloads', json((SELECT json_object(
+				'totalJobs', (SELECT count(*) FROM legacy_download_jobs),
+				'files', (SELECT count(*) FROM legacy_download_job_files),
+				'imports', (SELECT count(*) FROM operation_history WHERE type='import'),
+				'unresolvedCount', (SELECT count(*) FROM legacy_download_jobs WHERE status<>'completed' OR add_pending<>0),
+				'jobs', (SELECT json_group_array(json_object('hash', hash, 'title', original_title, 'year', release_year, 'status', status, 'addPending', json(CASE WHEN add_pending<>0 THEN 'true' ELSE 'false' END)))
+					FROM (SELECT * FROM legacy_download_jobs WHERE status<>'completed' OR add_pending<>0 ORDER BY updated_at DESC, hash LIMIT 100))))))
 			FROM (SELECT * FROM operation_history ORDER BY created_at DESC, id DESC LIMIT 100)`).Scan(&rows)
 		return json.RawMessage(rows), err
 	})
 	s.registerLibrary()
-	s.registerDownloads()
+	s.registerRetiredDownloads()
 	s.registerTorrents()
 	s.registerDownloadedFiles()
 	s.registerFileImports()

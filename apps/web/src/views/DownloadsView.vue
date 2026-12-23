@@ -116,15 +116,7 @@ onBeforeUnmount(() => {
 <template>
   <section>
     <div class="page-heading downloads-heading">
-      <div>
-        <h1>Загрузки</h1>
-        <RouterLink
-          class="legacy-download-link"
-          to="/downloads/legacy"
-        >
-          Прежние загрузки
-        </RouterLink>
-      </div>
+      <h1>Загрузки</h1>
       <div class="downloads-heading-actions">
         <button
           type="button"

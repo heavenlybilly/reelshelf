@@ -9,7 +9,9 @@ import (
 )
 
 // LoadRoots читает настроенные корни загрузок и медиатеки из app_settings.
-func LoadRoots(ctx context.Context, db *sql.DB) (Roots, error) {
+func LoadRoots(ctx context.Context, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}) (Roots, error) {
 	var downloads, media sql.NullString
 	err := db.QueryRowContext(ctx,
 		"SELECT downloads_path, media_path FROM app_settings WHERE id = 1").

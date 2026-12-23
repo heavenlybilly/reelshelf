@@ -176,9 +176,9 @@ func (s *usageSnapshot) loadDatabase(ctx context.Context, db *sql.DB) error {
 	}
 	rows.Close()
 
-	rows, err = db.QueryContext(ctx, `SELECT hash, original_title, release_year, status,
-		coalesce(media_file_id, 0)
-		FROM download_jobs
+	rows, err = db.QueryContext(ctx, `SELECT hash, original_title, release_year,
+		CASE WHEN status='completed' AND add_pending<>0 THEN 'pending_add' ELSE status END, coalesce(media_file_id, 0)
+		FROM legacy_download_jobs WHERE status<>'completed' OR add_pending<>0
 		ORDER BY created_at, hash`)
 	if err != nil {
 		return err
@@ -190,9 +190,6 @@ func (s *usageSnapshot) loadDatabase(ctx context.Context, db *sql.DB) error {
 		if err := rows.Scan(&hash, &title, &year, &status, &mediaFileID); err != nil {
 			rows.Close()
 			return err
-		}
-		if status == "completed" {
-			continue
 		}
 		s.activeTorrent++
 		if hash != "" {

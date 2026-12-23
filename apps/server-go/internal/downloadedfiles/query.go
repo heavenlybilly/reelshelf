@@ -124,7 +124,14 @@ func (o ListOptions) orderBy() string {
 	}
 }
 
-func loadFileRowsPage(ctx context.Context, db *sql.DB, limit, offset int, options ListOptions) ([]fileRow, int, error) {
+// A page and its scan state are read from the same short SQLite snapshot.
+// This also permits the single-file path to reuse the queries directly.
+type indexQueryer interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func loadFileRowsPage(ctx context.Context, db indexQueryer, limit, offset int, options ListOptions) ([]fileRow, int, error) {
 	where := " FROM downloaded_files WHERE trashed_at IS NULL"
 	args := []any{}
 	if options.FileType != "" {
@@ -178,7 +185,7 @@ func loadFileRowsPage(ctx context.Context, db *sql.DB, limit, offset int, option
 	return result, total, nil
 }
 
-func loadLinkedTorrents(ctx context.Context, db *sql.DB, fileIDs []int64) (map[int64][]LinkedTorrent, error) {
+func loadLinkedTorrents(ctx context.Context, db indexQueryer, fileIDs []int64) (map[int64][]LinkedTorrent, error) {
 	query := `SELECT l.downloaded_file_id, l.task_id, l.info_hash, l.task_name, l.file_index,
 		l.relative_path, l.link_kind, l.confidence, l.observed_at
 		FROM torrent_file_links l
@@ -406,7 +413,7 @@ func (s *Service) buildViews(ctx context.Context, rows []fileRow, root string,
 	return views, nil
 }
 
-func latestDownloadScan(ctx context.Context, db *sql.DB) (*ScanView, error) {
+func latestDownloadScan(ctx context.Context, db indexQueryer) (*ScanView, error) {
 	var view ScanView
 	var startedAt int64
 	var completedAt sql.NullInt64
@@ -477,11 +484,19 @@ func (s *Service) StatePageWithOptions(ctx context.Context, limit, offset int, o
 	if offset < 0 {
 		offset = 0
 	}
-	roots, err := fileguard.LoadRoots(ctx, s.DB)
+	// The scan publishes index rows and completion together. Capture count,
+	// page, links and scan metadata in the same transaction so the client
+	// cannot observe a completed scan with a stale or mismatched page.
+	tx, err := s.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return State{}, err
 	}
-	rows, total, err := loadFileRowsPage(ctx, s.DB, limit, offset, options)
+	defer tx.Rollback()
+	roots, err := fileguard.LoadRoots(ctx, tx)
+	if err != nil {
+		return State{}, err
+	}
+	rows, total, err := loadFileRowsPage(ctx, tx, limit, offset, options)
 	if err != nil {
 		return State{}, err
 	}
@@ -489,15 +504,20 @@ func (s *Service) StatePageWithOptions(ctx context.Context, limit, offset int, o
 	for _, row := range rows {
 		ids = append(ids, row.id)
 	}
-	links, err := loadLinkedTorrents(ctx, s.DB, ids)
+	links, err := loadLinkedTorrents(ctx, tx, ids)
 	if err != nil {
 		return State{}, err
 	}
+	scan, err := latestDownloadScan(ctx, tx)
+	if err != nil {
+		return State{}, err
+	}
+	if err = tx.Commit(); err != nil {
+		return State{}, err
+	}
+	// Filesystem and RPC checks are deliberately outside the transaction and
+	// revalidate the captured identities without holding a SQLite lock.
 	files, err := s.buildViews(ctx, rows, roots.Downloads, roots, links)
-	if err != nil {
-		return State{}, err
-	}
-	scan, err := latestDownloadScan(ctx, s.DB)
 	if err != nil {
 		return State{}, err
 	}

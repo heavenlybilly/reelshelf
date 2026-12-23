@@ -11,14 +11,14 @@ import (
 
 func insertDownloadJob(t *testing.T, fixture *operationFixture, hash, title string, year int, status string, mediaFileID any) {
 	t.Helper()
-	if _, err := fixture.db.Exec(`INSERT INTO download_jobs
+	if _, err := fixture.db.Exec(`INSERT INTO legacy_download_jobs
 		(hash, original_title, release_year, selected_file_index, selected_file_name,
 		status, created_at, updated_at, media_file_id)
 		VALUES (?, ?, ?, 0, ?, ?, 1, 1, ?)`,
 		hash, title, year, "Film (2016).mkv", status, mediaFileID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fixture.db.Exec(`INSERT INTO download_job_files
+	if _, err := fixture.db.Exec(`INSERT INTO legacy_download_job_files
 		(download_hash, file_index, name, size_bytes, wanted) VALUES (?, 0, ?, 5, 1)`,
 		hash, "Film (2016).mkv"); err != nil {
 		t.Fatal(err)
@@ -54,7 +54,7 @@ func TestLibraryMutationsBlockedForActiveAndStoppedLibraryTorrent(t *testing.T) 
 	_, err = fixture.lib.Execute("rename", fixture.id, MovieInput{Title: "Renamed", Year: 2016})
 	expectLibraryError(t, err, "MEDIA_TORRENT_ACTIVE")
 
-	if _, err := fixture.db.Exec("UPDATE download_jobs SET status = 'completed' WHERE hash = ?", hash); err != nil {
+	if _, err := fixture.db.Exec("UPDATE legacy_download_jobs SET status = 'completed' WHERE hash = ?", hash); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := fixture.lib.Execute("rename", fixture.id, MovieInput{Title: "Renamed", Year: 2016}); err != nil {
@@ -98,7 +98,7 @@ func TestHardlinkImportBlocksMutationsAndPreservesUserLinks(t *testing.T) {
 		t.Fatalf("delete removed file despite active hardlink torrent: %v", err)
 	}
 
-	if _, err := fixture.db.Exec("UPDATE download_jobs SET status = 'completed' WHERE hash = ?", hash); err != nil {
+	if _, err := fixture.db.Exec("UPDATE legacy_download_jobs SET status = 'completed' WHERE hash = ?", hash); err != nil {
 		t.Fatal(err)
 	}
 	_, err = fixture.lib.Execute("delete", fixture.id, MovieInput{})

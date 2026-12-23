@@ -129,140 +129,77 @@ test('library fits desktop and mobile screens', async ({ page }) => {
   await expect(page.getByText('API доступен. SQLite работает.')).toBeVisible();
 });
 
-test('previews torrent files and starts a download regardless of reported free space', async ({ page }) => {
-  await page.route('**/api/downloads', async (route) => {
-    if (route.request().method() === 'POST') {
-      await route.fulfill({
-        json: {
-          success: true,
-        },
-        status: 201,
-      });
-
-      return;
-    }
-    await route.fulfill({
-      json: {
-        connection: {
-          freeSpaceBytes: 0,
-          message: 'Transmission подключён.',
-          staleSince: null,
-          status: 'connected',
-          version: '4.1.4',
-        },
-        torrents: [],
-      },
-      status: 200,
-    });
-  });
-  await page.route('**/api/downloads/preview', async (route) => {
-    await route.fulfill({
-      json: {
-        files: [
-          {
-            index: 0,
-            isVideo: true,
-            name: 'release/movie.mkv',
-            sizeBytes: 2_147_483_648,
-          },
-          {
-            index: 1,
-            isVideo: false,
-            name: 'release/readme.txt',
-            sizeBytes: 1024,
-          },
-        ],
-        infoHash: 'a'.repeat(40),
-        name: 'release',
-        suggestedFileIndex: 0,
-        totalSizeBytes: 2_147_484_672,
-      },
-      status: 200,
-    });
-  });
-
-  await page.goto('/downloads/legacy');
-  await page
-    .getByRole('button', {
-      name: 'Добавить фильм',
-    })
-    .first()
-    .click();
-  await page.getByLabel('Оригинальное название').fill('Example Movie');
-  await page.getByLabel('Год').fill('2026');
-  await page.locator('input[type="file"]').setInputFiles({
-    buffer: Buffer.from('torrent'),
-    mimeType: 'application/x-bittorrent',
-    name: 'example.torrent',
-  });
-
-  await expect(
-    page
-      .getByText('release/movie.mkv', {
-        exact: true,
-      })
-      .first(),
-  ).toBeVisible();
-  await expect(page.getByText('release/readme.txt')).toBeVisible();
-  await expect(page.getByText('Example Movie (2026).ext')).toBeVisible();
-  await expect(
-    page.getByRole('button', {
-      name: 'Начать загрузку',
-    }),
-  ).toBeEnabled();
-  await page.screenshot({
-    fullPage: true,
-    path: 'test-results/download-preview.png',
-  });
-  const added = page.waitForRequest(
-    (request) =>
-      request.url().endsWith('/api/downloads') && request.method() === 'POST',
-  );
-  await page
-    .getByRole('button', {
-      name: 'Начать загрузку',
-    })
-    .click();
-  await added;
-});
-
-test('shows one state when the queue fails', async ({ page }) => {
-  await page.route('**/api/downloads', (route) =>
+test('retired downloads bookmark redirects to the current queue and errors stay clear', async ({ page }) => {
+  await page.route('**/api/torrents', (route) =>
     route.fulfill({
       json: null,
     }),
   );
   await page.goto('/downloads/legacy');
-  await expect(
-    page.getByText('Сервер вернул неизвестный формат загрузок.'),
-  ).toBeVisible();
+  await expect(page).toHaveURL(/\/downloads$/);
+  await expect(page.getByText('Не удалось получить загрузки')).toBeVisible();
   await expect(page.locator('.download-empty')).toHaveCount(1);
   await expect(page.getByText('Очередь пуста')).toHaveCount(0);
-  await expect(page.getByText('Подключение не настроено')).toHaveCount(0);
-
-  await page.unroute('**/api/downloads');
-  await page.route('**/api/downloads', (route) =>
+  await expect(page.getByText('Transmission не настроен')).toHaveCount(0);
+  await page.unroute('**/api/torrents');
+  await page.route('**/api/torrents', (route) =>
     route.fulfill({
       json: {
-        connection: {
-          message: 'Transmission временно недоступен.',
-          staleSince: '2026-12-13T19:00:00.000Z',
-          status: 'unavailable',
-          version: null,
-        },
-        torrents: [],
+        configured: true,
+        tasks: [],
       },
     }),
   );
-  const refresh = page.getByRole('button', {
-    name: 'Обновить список загрузок',
+  await page
+    .getByRole('button', {
+      name: 'Обновить список загрузок',
+    })
+    .click();
+  await expect(page.getByText('Очередь пуста')).toBeVisible();
+  await expect(page.getByText('Прежние загрузки')).toHaveCount(0);
+});
+
+test('history exposes old unresolved downloads as read-only diagnostics', async ({ page }) => {
+  await page.route('**/api/operations', (route) =>
+    route.fulfill({
+      json: {
+        operations: [],
+        legacyDownloads: {
+          totalJobs: 2,
+          files: 2,
+          imports: 1,
+          unresolvedCount: 1,
+          jobs: [
+            {
+              hash: 'a'.repeat(40),
+              title: 'Archived Film',
+              year: 2016,
+              status: 'error',
+              addPending: false,
+            },
+          ],
+        },
+      },
+    }),
+  );
+  await page.route('**/api/file-imports', (route) =>
+    route.fulfill({
+      json: {
+        imports: [],
+      },
+    }),
+  );
+  await page.goto('/history');
+  const diagnostic = page.getByRole('region', {
+    name: 'Прежние загрузки',
   });
-  await refresh.click();
+  await expect(diagnostic.getByText('Archived Film (2016)')).toBeVisible();
   await expect(
-    page.getByText('Transmission временно недоступен.'),
+    diagnostic.getByText('Незавершённых задач: 1.', {
+      exact: false,
+    }),
   ).toBeVisible();
-  await expect(page.locator('.download-empty')).toHaveCount(1);
-  await expect(page.getByText('Очередь пуста')).toHaveCount(0);
+  await expect(diagnostic.getByRole('button')).toHaveCount(0);
 });
 
 test('settings stay clear on desktop and mobile', async ({ page }) => {
@@ -2253,9 +2190,11 @@ test('batch trash and permanent deletion confirm each file and report partial re
       name: 'Корзина',
     })
     .click();
-  await expect(page.getByRole('button', {
-    name: 'Удалить выбранные навсегда',
-  })).toHaveCount(0);
+  await expect(
+    page.getByRole('button', {
+      name: 'Удалить выбранные навсегда',
+    }),
+  ).toHaveCount(0);
   await page
     .getByRole('checkbox', {
       name: 'Выбрать first.mkv',

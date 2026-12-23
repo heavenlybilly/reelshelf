@@ -348,8 +348,6 @@ transmission_action() {
             usermod -aG "$ACCOUNT" "$local_account"
             can_write "$local_account" "$download_dir" || { permission_hint "$download_dir"; die 'Transmission не может записывать в каталог загрузок.'; return 1; }
             can_hardlink "$local_account" "$download_dir" || { permission_hint "$download_dir"; die 'Transmission не может создавать жёсткие ссылки в каталоге загрузок.'; return 1; }
-            if [[ ! -d $download_dir/incomplete ]]; then install -d -o "$local_account" -g "$ACCOUNT" -m 2770 "$download_dir/incomplete"; fi
-            can_write "$local_account" "$download_dir/incomplete" || { permission_hint "$download_dir/incomplete"; return 1; }
             settings=''
             for candidate in /etc/transmission-daemon/settings.json /var/lib/transmission-daemon/.config/transmission-daemon/settings.json /var/lib/transmission-daemon/info/settings.json; do
                 if [[ -f $candidate ]]; then
@@ -375,8 +373,19 @@ import json, pathlib, sys
 user, password, downloads, port, _ = sys.stdin.buffer.read().decode().split("\0")
 path = pathlib.Path(sys.argv[1])
 settings = json.loads(path.read_text())
-updates = {"rpc-enabled": True, "rpc-port": int(port), "rpc-url": "/transmission/", "rpc-bind-address": "127.0.0.1", "rpc-whitelist-enabled": True, "rpc-whitelist": "127.0.0.1", "rpc-authentication-required": True, "rpc-username": user, "rpc-password": password, "download-dir": downloads, "incomplete-dir": downloads+"/incomplete", "incomplete-dir-enabled": True, "umask": 2}
+updates = {"rpc-enabled": True, "rpc-port": int(port), "rpc-url": "/transmission/", "rpc-bind-address": "127.0.0.1", "rpc-whitelist-enabled": True, "rpc-whitelist": "127.0.0.1", "rpc-authentication-required": True, "rpc-username": user, "rpc-password": password, "download-dir": downloads, "umask": 2}
 modern = "rpc_bind_address" in settings or "download_dir" in settings
+config_dirs = (path.parent, pathlib.Path("/var/lib/transmission-daemon/info"),
+               pathlib.Path("/var/lib/transmission-daemon/.config/transmission-daemon"))
+saved_tasks = any(directory.is_dir() and any(entry.is_file() for entry in directory.iterdir())
+                  for config_dir in config_dirs for directory in (config_dir / "torrents", config_dir / "resume"))
+if not saved_tasks:
+    updates["incomplete-dir-enabled"] = False
+    for key in ("incomplete-dir-enabled", "incomplete_dir_enabled"):
+        if key in settings:
+            settings[key] = False
+else:
+    print("Сохранены прежние задачи Transmission. Настройка incomplete-каталога не изменена.", file=sys.stderr)
 settings.update({(key.replace("-", "_") if modern else key): value for key, value in updates.items()})
 path.write_text(json.dumps(settings, indent=4)+"\n")
 ' "$settings"; then

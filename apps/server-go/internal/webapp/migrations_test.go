@@ -106,7 +106,7 @@ func TestMigrationFixesDownloadJobMediaFileForeignKey(t *testing.T) {
 	var tmdb, completed, mediaFile sql.NullInt64
 	if err := db.QueryRow(`SELECT original_title, release_year, selected_file_index, selected_file_name,
 		status, tmdb_id, completed_at, media_file_id, attempt_count, import_keep_seeding
-		FROM download_jobs WHERE hash = 'hash'`).Scan(&title, &year, &index, &selected, &status,
+		FROM legacy_download_jobs WHERE hash = 'hash'`).Scan(&title, &year, &index, &selected, &status,
 		&tmdb, &completed, &mediaFile, &attempts, &keepSeeding); err != nil {
 		t.Fatal(err)
 	}
@@ -116,10 +116,10 @@ func TestMigrationFixesDownloadJobMediaFileForeignKey(t *testing.T) {
 		t.Fatalf("download job changed during migration: %q %d %d %q %q %v %v %v %d %d",
 			title, year, index, selected, status, tmdb, completed, mediaFile, attempts, keepSeeding)
 	}
-	if err := db.QueryRow(`SELECT name FROM download_job_files WHERE download_hash = 'hash' AND file_index = 0`).Scan(&fileName); err != nil || fileName != "Film (2016).mkv" {
+	if err := db.QueryRow(`SELECT name FROM legacy_download_job_files WHERE download_hash = 'hash' AND file_index = 0`).Scan(&fileName); err != nil || fileName != "Film (2016).mkv" {
 		t.Fatalf("download job file lost: %q, %v", fileName, err)
 	}
-	rows, err := db.Query(`PRAGMA foreign_key_list(download_jobs)`)
+	rows, err := db.Query(`PRAGMA foreign_key_list(legacy_download_jobs)`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,22 +142,22 @@ func TestMigrationFixesDownloadJobMediaFileForeignKey(t *testing.T) {
 		t.Fatal("media_file_id foreign key missing")
 	}
 	var indexSQL sql.NullString
-	if err := db.QueryRow(`SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'download_job_files_hash_index_unique'`).Scan(&indexSQL); err != nil || !indexSQL.Valid || !strings.Contains(strings.ToUpper(indexSQL.String), "UNIQUE") {
-		t.Fatalf("download_job_files unique index lost: %v, %v", indexSQL, err)
+	if err := db.QueryRow(`SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'legacy_download_job_files_hash_index_unique'`).Scan(&indexSQL); err != nil || !indexSQL.Valid || !strings.Contains(strings.ToUpper(indexSQL.String), "UNIQUE") {
+		t.Fatalf("legacy_download_job_files unique index lost: %v, %v", indexSQL, err)
 	}
 	if _, err := db.Exec(`DELETE FROM media_files WHERE id = ?`, mediaID); err != nil {
 		t.Fatalf("delete imported media failed: %v", err)
 	}
-	if err := db.QueryRow(`SELECT media_file_id FROM download_jobs WHERE hash = 'hash'`).Scan(&mediaFile); err != nil || mediaFile.Valid {
+	if err := db.QueryRow(`SELECT media_file_id FROM legacy_download_jobs WHERE hash = 'hash'`).Scan(&mediaFile); err != nil || mediaFile.Valid {
 		t.Fatalf("download history was not preserved: %v, %v", mediaFile, err)
 	}
-	if err := db.QueryRow(`SELECT count(*) FROM download_job_files WHERE download_hash = 'hash'`).Scan(&attempts); err != nil || attempts != 1 {
+	if err := db.QueryRow(`SELECT count(*) FROM legacy_download_job_files WHERE download_hash = 'hash'`).Scan(&attempts); err != nil || attempts != 1 {
 		t.Fatalf("download files lost after media delete: %d, %v", attempts, err)
 	}
-	if _, err := db.Exec(`DELETE FROM download_jobs WHERE hash = 'hash'`); err != nil {
+	if _, err := db.Exec(`DELETE FROM legacy_download_jobs WHERE hash = 'hash'`); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.QueryRow(`SELECT count(*) FROM download_job_files WHERE download_hash = 'hash'`).Scan(&attempts); err != nil || attempts != 0 {
+	if err := db.QueryRow(`SELECT count(*) FROM legacy_download_job_files WHERE download_hash = 'hash'`).Scan(&attempts); err != nil || attempts != 0 {
 		t.Fatalf("download files cascade lost: %d, %v", attempts, err)
 	}
 }
@@ -230,7 +230,7 @@ func TestFreshDatabaseUsesSetNullForeignKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	rows, err := db.Query(`PRAGMA foreign_key_list(download_jobs)`)
+	rows, err := db.Query(`PRAGMA foreign_key_list(legacy_download_jobs)`)
 	if err != nil {
 		t.Fatal(err)
 	}

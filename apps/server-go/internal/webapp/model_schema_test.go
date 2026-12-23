@@ -24,7 +24,7 @@ func TestFreshDatabaseCreatesIndependentTorrentFileModel(t *testing.T) {
 	defer db.Close()
 
 	requiredTables := []string{
-		"movies", "media_files", "download_jobs", "download_job_files",
+		"movies", "media_files", "legacy_download_jobs", "legacy_download_job_files",
 		"torrent_tasks", "torrent_task_files", "downloaded_files",
 		"torrent_file_links", "file_imports", "download_scans",
 		"download_scan_errors", "operation_history",
@@ -34,6 +34,11 @@ func TestFreshDatabaseCreatesIndependentTorrentFileModel(t *testing.T) {
 		if err := db.QueryRow(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`, table).Scan(&name); err != nil {
 			t.Fatalf("table %s missing: %v", table, err)
 		}
+	}
+
+	var oldTables int
+	if err := db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('download_jobs','download_job_files')`).Scan(&oldTables); err != nil || oldTables != 0 {
+		t.Fatalf("old active schema remains: %d %v", oldTables, err)
 	}
 
 	hash := strings.Repeat("a", 40)

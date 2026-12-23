@@ -30,19 +30,8 @@ func (c *Client) ActionTask(ctx context.Context, id int64, action string) error 
 	return err
 }
 
-func (s *Service) rejectIndependentTask(hash string) error {
-	var count int
-	if err := s.DB.QueryRow(`SELECT count(*) FROM torrent_tasks WHERE info_hash=? AND removed_at IS NULL`, hash).Scan(&count); err != nil {
-		return err
-	}
-	if count != 0 {
-		return &Error{"TORRENT_TASK_INDEPENDENT", "Используйте API независимой задачи загрузки.", 409}
-	}
-	return nil
-}
-
 // ReserveTaskDirectory uses the existing ownership and shared-group policy.
 func ReserveTaskDirectory(root, name, hash string) error {
 	_, err := reserveOwnedDirectory(root, name, hash)
-	return err
+	return mapFileError(err)
 }

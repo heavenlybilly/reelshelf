@@ -15,21 +15,6 @@ type Error struct {
 
 func (e *Error) Error() string { return e.Message }
 
-/*
- * torrentAddError различает этап добавления торрента. staged означает, что
- * Transmission вернул hash в torrent-added, то есть торрент создан именно этим
- * вызовом. removed подтверждает успешное компенсирующее удаление. Без такого
- * подтверждения отсутствие торрента не установлено и его нельзя удалять вслепую.
- */
-type torrentAddError struct {
-	cause   error
-	staged  bool
-	removed bool
-}
-
-func (e *torrentAddError) Error() string { return e.cause.Error() }
-func (e *torrentAddError) Unwrap() error { return e.cause }
-
 type Options struct {
 	BaseURL   string `json:"baseUrl"`
 	Username  string `json:"username"`
@@ -53,15 +38,7 @@ type Client struct {
 
 	mu        sync.Mutex
 	sessionID string
-	revision  uint64
 	nextID    uint64
-	stateMu   sync.Mutex
-	version   any
-	versionAt time.Time
-	cached    *State
-	cachedAt  time.Time
-	cachedRev uint64
-	cachePath string
 
 	protocolMu       sync.Mutex
 	protocol         protocolMode
@@ -70,23 +47,9 @@ type Client struct {
 	rpcVersionNumber int
 }
 
-type State struct {
-	Connection Object   `json:"connection"`
-	Torrents   []Object `json:"torrents"`
-}
-
-type File struct {
-	Downloaded int64   `json:"downloadedBytes"`
-	Index      int     `json:"index"`
-	Name       string  `json:"name"`
-	Priority   int     `json:"priority"`
-	Progress   float64 `json:"progress"`
-	Size       int64   `json:"sizeBytes"`
-}
-
 /*
  * SafetyTorrentFile и SafetyTorrent описывают свежий полный снимок RPC для
- * проверок безопасности. В отличие от File здесь сохраняется признак выбора
+ * проверок безопасности. Здесь сохраняется признак выбора
  * файла (wanted) и известность этого признака: если Transmission не сообщил
  * fileStats, полнота файла остаётся непроверенной, а путь всё равно защищается.
  */
@@ -134,13 +97,6 @@ type SafetySnapshot struct {
 	Torrents             []SafetyTorrent
 }
 
-type AddInput struct {
-	OriginalTitle string `json:"originalTitle"`
-	ReleaseYear   int    `json:"releaseYear"`
-	SelectedIndex int    `json:"selectedFileIndex"`
-	Metainfo      string `json:"metainfo"`
-}
-
 func NewClient(options Options) *Client {
 	return &Client{
 		options: options,
@@ -165,11 +121,6 @@ func (c *Client) call(ctx context.Context, method string, args Object) (Object, 
 
 func (c *Client) execute(ctx context.Context, mode protocolMode, method string, args Object) (Object, error) {
 	c.mu.Lock()
-	switch method {
-	case "free-space", "session-get", "torrent-get":
-	default:
-		c.revision++
-	}
 	var id uint64
 	if mode == protocolJSONRPC {
 		c.nextID++

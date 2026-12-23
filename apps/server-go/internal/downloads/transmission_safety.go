@@ -7,12 +7,6 @@ import (
 	"strings"
 )
 
-var torrentFields = []string{
-	"activity_date", "added_date", "download_dir", "downloaded_ever", "eta", "hash_string", "labels",
-	"is_stalled", "left_until_done", "name", "peers_connected", "peers_sending_to_us", "percent_done", "rate_download", "rate_upload", "queue_position", "status", "total_size", "tracker_stats",
-	"error_string", "upload_ratio",
-}
-
 var safetyTorrentFields = []string{
 	"added_date", "download_dir", "error", "error_string", "file_stats", "files",
 	"hash_string", "id", "labels", "left_until_done", "name", "percent_done", "status", "total_size", "rate_download", "rate_upload",
@@ -276,8 +270,4 @@ func fileWanted(stat Object) (bool, bool) {
 	default:
 		return false, false
 	}
-}
-
-func torrentStarted(row Object) bool {
-	return number(row, "status") != 0
 }

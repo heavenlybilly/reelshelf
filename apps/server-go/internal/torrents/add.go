@@ -76,11 +76,11 @@ func (s *Service) Add(ctx context.Context, input AddInput) (Task, error) {
 		return Task{}, conflict("Для независимых задач отключите отдельный incomplete-каталог Transmission.")
 	}
 	var legacy int
-	if err = s.DB.QueryRow(`SELECT count(*) FROM download_jobs WHERE hash=? AND status<>'completed'`, input.Hash).Scan(&legacy); err != nil {
+	if err = s.DB.QueryRow(`SELECT count(*) FROM legacy_download_jobs WHERE hash=? AND (status<>'completed' OR add_pending<>0)`, input.Hash).Scan(&legacy); err != nil {
 		return Task{}, err
 	}
 	if legacy > 0 {
-		return Task{}, conflict("Существует прежняя задача с этим hash.")
+		return Task{}, conflict("Существует прежняя задача с этим hash. Проверьте историю операций.")
 	}
 	if find(snapshot, input.Hash) != nil {
 		return Task{}, conflict("Торрент уже существует в Transmission.")
